@@ -4,6 +4,15 @@ Read [AI_POLICY.md](AI_POLICY.md) and [CONTRIBUTING.md](CONTRIBUTING.md) before 
 Follow the [coding standards](docs/developer_guide/coding_standards.md) and the relevant developer
 guide for the area you change.
 
+## Fork override (`mmyyrroonn/nautilus_trader`)
+
+For normal work in this fork (not upstream `nautechsystems/nautilus_trader` contributions):
+
+- Target `main` (`origin/main`) instead of `develop`.
+- Follow the global PR workflow: branch from fresh `origin/main`, commit, push, and open a PR against `main` (`gh pr create --base main`). Hold merging until explicitly requested or confirmed ready.
+- Upstream restrictions below prohibiting commits, pushes, GitHub PR operations, or Conventional Commits apply only when preparing upstream PRs to `nautechsystems/nautilus_trader`.
+- Keep all engineering, exact-arithmetic, testing, and verification standards below.
+
 ## Working rules
 
 **NautilusTrader can execute live trades involving real capital. Hold every change to a very high
