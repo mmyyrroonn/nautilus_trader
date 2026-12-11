@@ -4,6 +4,16 @@ Read [AI_POLICY.md](AI_POLICY.md) and [CONTRIBUTING.md](CONTRIBUTING.md) before 
 Follow the [coding standards](docs/developer_guide/coding_standards.md) and the relevant developer
 guide for the area you change.
 
+## Fork override (mmyyrroonn/nautilus_trader)
+
+- The clean v2 base branch is `feat/v2-clean-base` (anchored on upstream
+  `163e3df71ddc28b79b516b57b68e852bf09eb025`). Legacy five-venue `v2.0.0rc4` history is archived
+  read-only at `archive/v2.0.0rc4-five-venue` (`619a58bb7b`).
+- For normal work on this fork's clean baseline, target `feat/v2-clean-base`
+  (`gh pr create --base feat/v2-clean-base`) rather than `develop` or archived `v2.0.0rc4`
+  history, while keeping all upstream engineering, exact-arithmetic, and verification standards
+  below.
+
 ## Working rules
 
 **NautilusTrader can execute live trades involving real capital. Hold every change to a very high
