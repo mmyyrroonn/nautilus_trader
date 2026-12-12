@@ -68,6 +68,13 @@ struct TestServerState {
     received_pong: Arc<AtomicBool>,
     last_pong: Arc<tokio::sync::Mutex<Option<Vec<u8>>>>,
     ping_count: Arc<AtomicUsize>,
+    total_connections: Arc<AtomicUsize>,
+    conn_post_delays_ms: Arc<tokio::sync::Mutex<std::collections::HashMap<usize, u64>>>,
+    conn_bbo_delays_ms: Arc<tokio::sync::Mutex<std::collections::HashMap<usize, u64>>>,
+    post_conn_log: Arc<tokio::sync::Mutex<Vec<usize>>>,
+    unsub_ack_delay_ms: Arc<AtomicU64>,
+    drop_all_after_first_text: Arc<AtomicBool>,
+    reject_upgrades_after: Arc<AtomicUsize>,
 }
 
 impl Default for TestServerState {
@@ -84,6 +91,15 @@ impl Default for TestServerState {
             received_pong: Arc::new(AtomicBool::new(false)),
             last_pong: Arc::new(tokio::sync::Mutex::new(None)),
             ping_count: Arc::new(AtomicUsize::new(0)),
+            total_connections: Arc::new(AtomicUsize::new(0)),
+            conn_post_delays_ms: Arc::new(
+                tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            ),
+            conn_bbo_delays_ms: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            post_conn_log: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            unsub_ack_delay_ms: Arc::new(AtomicU64::new(0)),
+            drop_all_after_first_text: Arc::new(AtomicBool::new(false)),
+            reject_upgrades_after: Arc::new(AtomicUsize::new(usize::MAX)),
         }
     }
 }
@@ -135,6 +151,13 @@ async fn handle_ws_upgrade(
     ws: WebSocketUpgrade,
     State(state): State<Arc<TestServerState>>,
 ) -> Response {
+    use axum::response::IntoResponse;
+
+    let limit = state.reject_upgrades_after.load(Ordering::Relaxed);
+    if state.total_connections.load(Ordering::Relaxed) >= limit {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+
     let upgrade_delay_ms = state.next_upgrade_delay_ms.swap(0, Ordering::Relaxed);
     if upgrade_delay_ms > 0 {
         tokio::time::sleep(Duration::from_millis(upgrade_delay_ms)).await;
@@ -144,6 +167,7 @@ async fn handle_ws_upgrade(
 }
 
 async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
+    let conn_id = state.total_connections.fetch_add(1, Ordering::Relaxed);
     {
         let mut count = state.connection_count.lock().await;
         *count += 1;
@@ -231,15 +255,34 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                                             "channel": sub_type,
                                             "data": []
                                         }),
-                                        "bbo" => json!({
-                                            "channel": "bbo",
-                                            "data": {
-                                                "coin": "BTC",
-                                                "bid": "98450.00",
-                                                "ask": "98451.00",
-                                                "time": 1_703_875_200_000_u64
+                                        "bbo" => {
+                                            let delay_ms = state
+                                                .conn_bbo_delays_ms
+                                                .lock()
+                                                .await
+                                                .get(&conn_id)
+                                                .copied()
+                                                .unwrap_or(0);
+                                            if delay_ms > 0 {
+                                                tokio::time::sleep(Duration::from_millis(delay_ms))
+                                                    .await;
                                             }
-                                        }),
+                                            let coin = subscription
+                                                .get("coin")
+                                                .and_then(|c| c.as_str())
+                                                .unwrap_or("BTC");
+                                            json!({
+                                                "channel": "bbo",
+                                                "data": {
+                                                    "coin": coin,
+                                                    "time": 1_703_875_200_000_u64,
+                                                    "bbo": [
+                                                        {"px": "98450.00", "sz": "1.0", "n": 1},
+                                                        {"px": "98451.00", "sz": "1.0", "n": 1}
+                                                    ]
+                                                }
+                                            })
+                                        }
                                         "allMids" => allmids_payload.clone(),
                                         "allDexsAssetCtxs" => all_dexs_asset_ctxs_payload.clone(),
                                         "userTwapHistory" => load_json("ws_user_twap_history.json"),
@@ -278,6 +321,50 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                                     .unwrap_or("unknown");
                                 let mut subs = state.subscriptions.lock().await;
                                 subs.retain(|(t, _)| t != sub_type);
+                                drop(subs);
+
+                                let ack_delay_ms = state.unsub_ack_delay_ms.load(Ordering::Relaxed);
+                                if ack_delay_ms > 0 {
+                                    tokio::time::sleep(Duration::from_millis(ack_delay_ms)).await;
+                                    if sub_type == "bbo" {
+                                        let coin = subscription
+                                            .get("coin")
+                                            .and_then(|c| c.as_str())
+                                            .unwrap_or("BTC");
+                                        let inflight_bbo = json!({
+                                            "channel": "bbo",
+                                            "data": {
+                                                "coin": coin,
+                                                "time": 1_703_875_200_999_u64,
+                                                "bbo": [
+                                                    {"px": "98455.00", "sz": "1.0", "n": 1},
+                                                    {"px": "98456.00", "sz": "1.0", "n": 1}
+                                                ]
+                                            }
+                                        });
+                                        if socket
+                                            .send(Message::Text(inflight_bbo.to_string().into()))
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    let ack = json!({
+                                        "channel": "subscriptionResponse",
+                                        "data": {
+                                            "method": "unsubscribe",
+                                            "subscription": subscription,
+                                        }
+                                    });
+                                    if socket
+                                        .send(Message::Text(ack.to_string().into()))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
                             }
                         }
                         Some("ping") => {
@@ -287,6 +374,60 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
 
                             if socket
                                 .send(Message::Text(pong_response.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Some("post") => {
+                            let post_id = payload.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let req_type = payload
+                                .pointer("/request/type")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("info");
+                            state.post_conn_log.lock().await.push(conn_id);
+                            let delay_ms = state
+                                .conn_post_delays_ms
+                                .lock()
+                                .await
+                                .get(&conn_id)
+                                .copied()
+                                .unwrap_or(0);
+                            if delay_ms > 0 {
+                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            }
+                            let reply = if req_type == "action" {
+                                json!({
+                                    "channel": "post",
+                                    "data": {
+                                        "id": post_id,
+                                        "response": {
+                                            "type": "action",
+                                            "payload": {
+                                                "status": "ok",
+                                                "response": {
+                                                    "type": "cancel",
+                                                    "data": {"statuses": ["success"]}
+                                                }
+                                            }
+                                        }
+                                    }
+                                })
+                            } else {
+                                json!({
+                                    "channel": "post",
+                                    "data": {
+                                        "id": post_id,
+                                        "response": {
+                                            "type": "info",
+                                            "payload": {"status": "ok", "conn_id": conn_id}
+                                        }
+                                    }
+                                })
+                            };
+                            if socket
+                                .send(Message::Text(reply.to_string().into()))
                                 .await
                                 .is_err()
                             {
@@ -312,7 +453,9 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
             _ => {}
         }
 
-        if state.drop_next_connection.load(Ordering::Relaxed) {
+        if state.drop_all_after_first_text.load(Ordering::Relaxed)
+            || state.drop_next_connection.load(Ordering::Relaxed)
+        {
             let _ = socket.send(Message::Close(None)).await;
             break;
         }
@@ -2754,4 +2897,229 @@ async fn next_all_mids_emission(
         }
         other => panic!("unexpected message type: {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn test_multi_ws_select_execution_post_picks_fastest_and_closes_losers() {
+    use nautilus_network::SocketStateSink;
+
+    let state = Arc::new(TestServerState::default());
+    {
+        let mut delays = state.conn_post_delays_ms.lock().await;
+        delays.insert(0, 140);
+        delays.insert(1, 2);
+        delays.insert(2, 160);
+    }
+    let addr = start_ws_server(state.clone()).await;
+    let ws_url = format!("ws://{addr}/ws");
+
+    let recorded_states = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let recorded_states_cb = Arc::clone(&recorded_states);
+    let sink = SocketStateSink::new(move |s| {
+        recorded_states_cb.lock().push(s);
+    });
+
+    let mut client = HyperliquidWebSocketClient::new(
+        Some(ws_url),
+        HyperliquidEnvironment::Mainnet,
+        None,
+        TransportBackend::default(),
+        None,
+    )
+    .with_state_sink(sink)
+    .with_ws_selection(
+        3,
+        Duration::from_millis(320),
+        nautilus_hyperliquid::websocket::WsSelectMode::ExecutionPost,
+    );
+    cache_test_instruments(&mut client);
+
+    client.connect().await.expect("multi-ws connect failed");
+    wait_until_active(&client, 2.0).await.unwrap();
+
+    wait_until_async(
+        || {
+            let state = state.clone();
+            async move { *state.connection_count.lock().await == 1 }
+        },
+        Duration::from_secs(3),
+    )
+    .await;
+    // Probe sockets remain isolated from raw external SocketStateSink callbacks.
+    assert!(recorded_states.lock().is_empty());
+
+    // Subsequent post requests must route solely to winning fast conn_id=1.
+    state.post_conn_log.lock().await.clear();
+    let signer = nautilus_hyperliquid::http::client::HyperliquidHttpClient::from_credentials(
+        "0x59c6995e998f97a5a0044966f094538a1da6d1310dce3f687da73cf015b05d7e",
+        None,
+        HyperliquidEnvironment::Mainnet,
+        5,
+        None,
+    )
+    .expect("signer construction should succeed");
+    let action = nautilus_hyperliquid::http::models::HyperliquidExchangeAction::Cancel {
+        cancels: vec![],
+        fast: None,
+    };
+    let resp = client
+        .post_action_exec(&signer, &action)
+        .await
+        .expect("post on winning connection should succeed");
+    assert!(resp.is_ok());
+    assert_eq!(*state.post_conn_log.lock().await, vec![1]);
+
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_multi_ws_select_market_data_picks_earliest_bbo_and_drains_probes() {
+    let state = Arc::new(TestServerState::default());
+    {
+        let mut bbo_delays = state.conn_bbo_delays_ms.lock().await;
+        bbo_delays.insert(0, 120);
+        bbo_delays.insert(1, 130);
+        bbo_delays.insert(2, 2);
+    }
+    let addr = start_ws_server(state.clone()).await;
+    let ws_url = format!("ws://{addr}/ws");
+
+    let mut client = HyperliquidWebSocketClient::new(
+        Some(ws_url),
+        HyperliquidEnvironment::Mainnet,
+        None,
+        TransportBackend::default(),
+        None,
+    )
+    .with_ws_selection(
+        3,
+        Duration::from_millis(320),
+        nautilus_hyperliquid::websocket::WsSelectMode::MarketData,
+    );
+    cache_test_instruments(&mut client);
+
+    client.connect().await.expect("multi-ws connect failed");
+    wait_until_active(&client, 2.0).await.unwrap();
+
+    wait_until_async(
+        || {
+            let state = state.clone();
+            async move { *state.connection_count.lock().await == 1 }
+        },
+        Duration::from_secs(3),
+    )
+    .await;
+    assert!(
+        state.unsubscriptions.lock().await.len() >= 2,
+        "probe bbo subscriptions must be unsubscribed before promotion"
+    );
+
+    // No probe BBO frames may leak into the handler after promotion.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), client.next_event())
+            .await
+            .is_err()
+    );
+
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_multi_ws_select_market_data_waits_for_unsub_ack_and_drains_delayed_bbo() {
+    let state = Arc::new(TestServerState::default());
+    // Exceeds WINNER_DRAIN_IDLE (35ms) so drain must wait for explicit unsubscribe acks.
+    state.unsub_ack_delay_ms.store(75, Ordering::Relaxed);
+    {
+        let mut bbo_delays = state.conn_bbo_delays_ms.lock().await;
+        bbo_delays.insert(0, 120);
+        bbo_delays.insert(1, 2);
+    }
+    let addr = start_ws_server(state.clone()).await;
+    let ws_url = format!("ws://{addr}/ws");
+
+    let mut client = HyperliquidWebSocketClient::new(
+        Some(ws_url),
+        HyperliquidEnvironment::Mainnet,
+        None,
+        TransportBackend::default(),
+        None,
+    )
+    .with_ws_selection(
+        2,
+        Duration::from_millis(250),
+        nautilus_hyperliquid::websocket::WsSelectMode::MarketData,
+    );
+    cache_test_instruments(&mut client);
+
+    client.connect().await.expect("multi-ws connect failed");
+    wait_until_active(&client, 2.0).await.unwrap();
+
+    // The in-flight BBO sent 75ms after unsubscribe (before the ack) must not leak into live data.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), client.next_event())
+            .await
+            .is_err()
+    );
+
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_multi_ws_select_rejects_all_inactive_candidates() {
+    let state = Arc::new(TestServerState::default());
+    state
+        .drop_all_after_first_text
+        .store(true, Ordering::Relaxed);
+    state.reject_upgrades_after.store(2, Ordering::Relaxed);
+    let addr = start_ws_server(state.clone()).await;
+    let ws_url = format!("ws://{addr}/ws");
+
+    let mut client = HyperliquidWebSocketClient::new(
+        Some(ws_url),
+        HyperliquidEnvironment::Mainnet,
+        None,
+        TransportBackend::default(),
+        None,
+    )
+    .with_ws_selection(
+        2,
+        Duration::from_millis(200),
+        nautilus_hyperliquid::websocket::WsSelectMode::ExecutionPost,
+    );
+
+    let err = client
+        .connect()
+        .await
+        .expect_err("selection must not promote an inactive candidate");
+    assert!(
+        err.to_string().contains("became inactive"),
+        "unexpected error: {err}"
+    );
+    assert!(!client.is_active());
+}
+
+#[tokio::test]
+async fn test_multi_ws_select_redacts_credentials_in_connection_failure_error() {
+    let ws_url = "ws://secret-user:secret-pass@127.0.0.1:1/ws?token=secret-token".to_string();
+    let mut client = HyperliquidWebSocketClient::new(
+        Some(ws_url),
+        HyperliquidEnvironment::Mainnet,
+        None,
+        TransportBackend::default(),
+        None,
+    )
+    .with_ws_selection(
+        2,
+        Duration::from_millis(150),
+        nautilus_hyperliquid::websocket::WsSelectMode::ExecutionPost,
+    );
+
+    let err = client
+        .connect()
+        .await
+        .expect_err("connecting to closed port must fail");
+    let message = format!("{err:#}");
+    assert!(!message.contains("secret-user"), "leaked user: {message}");
+    assert!(!message.contains("secret-pass"), "leaked pass: {message}");
+    assert!(!message.contains("secret-token"), "leaked token: {message}");
 }

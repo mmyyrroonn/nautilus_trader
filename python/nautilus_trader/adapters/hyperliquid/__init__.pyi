@@ -98,6 +98,10 @@ class HyperliquidDataClientConfig:
     @property
     def instrument_provider(self) -> live.InstrumentProviderConfig: ...
     @property
+    def ws_select_candidates(self) -> int: ...
+    @property
+    def ws_select_probe_ms(self) -> int: ...
+    @property
     def book_feed(self) -> str: ...
     @property
     def has_proxy_url(self) -> bool: ...
@@ -121,6 +125,8 @@ class HyperliquidDataClientConfig:
         book_snapshot_timeout_secs: int | None = None,
         book_feed: str | None = None,
         instrument_provider: live.InstrumentProviderConfig | None = None,
+        ws_select_candidates: int | None = None,
+        ws_select_probe_ms: int | None = None,
     ) -> HyperliquidDataClientConfig: ...
 
 @typing.final
@@ -167,6 +173,10 @@ class HyperliquidExecutionClientConfig:
     @property
     def scheduled_cancel_timeout_secs(self) -> int | None: ...
     @property
+    def ws_select_candidates(self) -> int: ...
+    @property
+    def ws_select_probe_ms(self) -> int: ...
+    @property
     def has_proxy_url(self) -> bool: ...
     def __new__(
         cls,
@@ -190,6 +200,8 @@ class HyperliquidExecutionClientConfig:
         transport_backend: network.TransportBackend | None = None,
         scheduled_cancel_timeout_secs: int | None = None,
         product_types: typing.Sequence[HyperliquidProductType] | None = None,
+        ws_select_candidates: int | None = None,
+        ws_select_probe_ms: int | None = None,
     ) -> HyperliquidExecutionClientConfig: ...
 
 @typing.final

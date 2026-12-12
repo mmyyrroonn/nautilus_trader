@@ -54,10 +54,7 @@ use nautilus_core::{
     datetime::{datetime_to_unix_nanos, unix_nanos_to_iso8601},
     time::{AtomicTime, get_atomic_clock_realtime},
 };
-use nautilus_live::{
-    SocketControl,
-    task::{TaskGroup, TaskGroupGuard, TaskSpawner},
-};
+use nautilus_live::task::{TaskGroup, TaskGroupGuard, TaskSpawner};
 use nautilus_model::{
     data::{Bar, BarType, BookOrder, CustomData, Data, DataType, FundingRateUpdate, TradeTick},
     enums::{BarAggregation, BookType, OrderSide},
@@ -87,7 +84,7 @@ use crate::{
         parse::parse_recent_trade,
     },
     websocket::{
-        DATA_STREAMS_ENDPOINT,
+        DATA_STREAMS_ENDPOINT, WsSelectMode,
         book::{BookStreamOptions, BookStreamUse},
         client::HyperliquidWebSocketClient,
         messages::NautilusWsMessage,
@@ -175,12 +172,13 @@ impl HyperliquidDataClient {
             config.transport_backend,
             proxy_url,
             config.book_feed,
-        );
-        let ws_client = ws_client.with_socket_control(SocketControl::new(
-            client_id,
-            Some(*HYPERLIQUID_VENUE),
-            DATA_STREAMS_ENDPOINT,
-        ));
+        )
+        .with_ws_selection(
+            config.ws_select_candidates,
+            Duration::from_millis(config.ws_select_probe_ms),
+            WsSelectMode::MarketData,
+        )
+        .with_socket_endpoint(client_id, Some(*HYPERLIQUID_VENUE), DATA_STREAMS_ENDPOINT);
         let mut stream_health_monitor = MarketDataStreamHealthMonitor::new(
             Duration::from_secs(config.stale_stream_receive_timeout_secs),
             Duration::from_secs(config.stale_stream_warning_cooldown_secs),
