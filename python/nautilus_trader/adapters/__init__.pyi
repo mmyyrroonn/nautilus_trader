@@ -20,6 +20,7 @@ from . import kalshi
 from . import kraken
 from . import lighter
 from . import okx
+from . import ondo
 from . import polymarket
 from . import sandbox
 from . import tardis
@@ -44,6 +45,7 @@ __all__ = [
     "kraken",
     "lighter",
     "okx",
+    "ondo",
     "polymarket",
     "sandbox",
     "tardis",
