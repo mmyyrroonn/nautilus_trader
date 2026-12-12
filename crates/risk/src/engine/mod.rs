@@ -1059,6 +1059,7 @@ impl RiskEngine {
             command.quantity,
             order.is_quote_quantity(),
             false,
+            order.is_reduce_only(),
         );
 
         if let Some(reason) = reason {
@@ -1214,6 +1215,7 @@ impl RiskEngine {
             Some(order.quantity()),
             order.is_quote_quantity(),
             full_position_exit,
+            order.is_reduce_only(),
         );
 
         if let Some(reason) = reason {
@@ -1801,6 +1803,7 @@ impl RiskEngine {
         quantity: Option<Quantity>,
         is_quote_quantity: bool,
         full_position_exit: bool,
+        is_reduce_only: bool,
     ) -> Option<OrderDeniedReason> {
         let quantity_val = quantity?;
 
@@ -1829,8 +1832,9 @@ impl RiskEngine {
             });
         }
 
-        // Check minimum quantity
-        if let Some(min_quantity) = instrument.min_quantity()
+        // Positive reduce-only residuals can be smaller than entry minima; keep precision and maxima
+        if !(is_reduce_only && quantity_val.is_positive())
+            && let Some(min_quantity) = instrument.min_quantity()
             && quantity_val < min_quantity
         {
             return Some(OrderDeniedReason::QuantityBelowMinimum {
@@ -2511,35 +2515,27 @@ impl AccountRisk<'_> {
         // distinct per-order-type minimums. The venue is authoritative for
         // quote-denominated sizing; rely on `min_notional`/`max_notional` below.
         if !order.is_quote_quantity() && !self.full_position_exit {
-            if let Some(max_quantity) = self.instrument.max_quantity()
+            let quantity_denial = if let Some(max_quantity) = self.instrument.max_quantity()
                 && effective_quantity > max_quantity
             {
-                self.check.reject(
-                    self.engine,
-                    order,
-                    &OrderDeniedReason::QuantityExceedsMaximum {
-                        effective_quantity,
-                        max_quantity,
-                    }
-                    .to_string(),
-                );
-
-                return false; // Denied
-            }
-
-            if let Some(min_quantity) = self.instrument.min_quantity()
+                Some(OrderDeniedReason::QuantityExceedsMaximum {
+                    effective_quantity,
+                    max_quantity,
+                })
+            } else if !(order.is_reduce_only() && effective_quantity.is_positive())
+                && let Some(min_quantity) = self.instrument.min_quantity()
                 && effective_quantity < min_quantity
             {
-                self.check.reject(
-                    self.engine,
-                    order,
-                    &OrderDeniedReason::QuantityBelowMinimum {
-                        effective_quantity,
-                        min_quantity,
-                    }
-                    .to_string(),
-                );
+                Some(OrderDeniedReason::QuantityBelowMinimum {
+                    effective_quantity,
+                    min_quantity,
+                })
+            } else {
+                None
+            };
 
+            if let Some(reason) = quantity_denial {
+                self.check.reject(self.engine, order, &reason.to_string());
                 return false; // Denied
             }
         }

@@ -191,7 +191,7 @@ impl LiveDataEngineConfig {
         clippy::needless_pass_by_value,
         reason = "PyO3 #[new] requires owned params"
     )]
-    #[pyo3(signature = (time_bars_build_with_no_updates=None, time_bars_timestamp_on_close=None, time_bars_skip_first_non_full_bar=None, time_bars_interval_type=None, time_bars_build_delay=None, time_bars_origin_offset=None, validate_data_sequence=None, buffer_deltas=None, emit_quotes_from_book=None, emit_quotes_from_book_depths=None, external_clients=None, debug=None, time_bars_time_zone=None))]
+    #[pyo3(signature = (time_bars_build_with_no_updates=None, time_bars_timestamp_on_close=None, time_bars_skip_first_non_full_bar=None, time_bars_interval_type=None, time_bars_build_delay=None, time_bars_origin_offset=None, validate_data_sequence=None, buffer_deltas=None, emit_quotes_from_book=None, emit_quotes_from_book_depths=None, external_clients=None, debug=None, time_bars_time_zone=None, coalesce_book_deltas=None))]
     fn py_new(
         time_bars_build_with_no_updates: Option<bool>,
         time_bars_timestamp_on_close: Option<bool>,
@@ -206,6 +206,7 @@ impl LiveDataEngineConfig {
         external_clients: Option<Vec<ClientId>>,
         debug: Option<bool>,
         time_bars_time_zone: Option<String>,
+        coalesce_book_deltas: Option<bool>,
     ) -> PyResult<Self> {
         if let Some(name) = &time_bars_time_zone {
             get_timezone(name).map_err(to_pyvalue_err)?;
@@ -232,6 +233,7 @@ impl LiveDataEngineConfig {
             validate_data_sequence: validate_data_sequence
                 .unwrap_or(default.validate_data_sequence),
             buffer_deltas: buffer_deltas.unwrap_or(default.buffer_deltas),
+            coalesce_book_deltas: coalesce_book_deltas.unwrap_or(default.coalesce_book_deltas),
             emit_quotes_from_book: emit_quotes_from_book.unwrap_or(default.emit_quotes_from_book),
             emit_quotes_from_book_depths: emit_quotes_from_book_depths
                 .unwrap_or(default.emit_quotes_from_book_depths),
@@ -293,6 +295,12 @@ impl LiveDataEngineConfig {
     #[pyo3(name = "buffer_deltas")]
     const fn py_buffer_deltas(&self) -> bool {
         self.buffer_deltas
+    }
+
+    #[getter]
+    #[pyo3(name = "coalesce_book_deltas")]
+    const fn py_coalesce_book_deltas(&self) -> bool {
+        self.coalesce_book_deltas
     }
 
     #[getter]
@@ -1478,5 +1486,36 @@ mod tests {
                 expected
             );
         });
+    }
+
+    #[rstest]
+    fn live_data_engine_config_exposes_coalesce_book_deltas() {
+        Python::initialize();
+        let default_cfg = LiveDataEngineConfig::py_new(
+            None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+        )
+        .unwrap();
+        assert!(!default_cfg.py_coalesce_book_deltas());
+
+        let enabled_cfg = LiveDataEngineConfig::py_new(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(false),
+            Some(false),
+            None,
+            None,
+            None,
+            Some(true),
+        )
+        .unwrap();
+        assert!(enabled_cfg.py_coalesce_book_deltas());
+        assert!(!enabled_cfg.py_emit_quotes_from_book());
+        assert!(!enabled_cfg.py_emit_quotes_from_book_depths());
     }
 }

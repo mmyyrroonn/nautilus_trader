@@ -149,6 +149,7 @@ use crate::{
 pub mod builder;
 pub mod config;
 
+mod coalesce;
 mod metrics;
 mod queue;
 mod reconciliation;
@@ -159,6 +160,7 @@ pub mod plugin;
 
 use builder::ExternalMessageBusIngress;
 pub use builder::LiveNodeBuilder;
+use coalesce::{DataEventCoalescer, recv_data_event};
 use config::{LiveNodeConfig, PluginConfig, live_deadline, validate_live_environment};
 use metrics::RunnerChannelQueueDepths;
 pub(crate) use metrics::RunnerMetrics;
@@ -1237,10 +1239,12 @@ impl LiveNode {
                     .abort_startup("External message bus ingress failed to start")
                     .await;
 
-                let Ok(()) =
-                    Self::drain_receivers(&mut receivers, deferred_exec_events.into_iter(), || {
-                        Ok::<_, std::convert::Infallible>(())
-                    });
+                let Ok(()) = Self::drain_receivers(
+                    &mut receivers,
+                    deferred_exec_events.into_iter(),
+                    None,
+                    || Ok::<_, std::convert::Infallible>(()),
+                );
 
                 log::info!("Event loop stopped");
 
@@ -1541,6 +1545,11 @@ impl LiveNode {
             .queue_monitor
             .as_ref()
             .map(|config| QueueMonitor::new(config, metrics.snapshot()));
+        let mut data_coalescer = self
+            .config
+            .data_engine
+            .coalesce_book_deltas
+            .then(|| DataEventCoalescer::with_cache(self.kernel.cache()));
         let mut dispatches_since_yield = 0_usize;
         let mut skip_time = false;
         let mut skip_data = false;
@@ -1565,7 +1574,11 @@ impl LiveNode {
             let is_shutting_down = self.state() == NodeState::ShuttingDown;
             let is_running = self.state() == NodeState::Running;
             let commands_empty = receivers.data_cmd.is_empty();
-            let poll_time = !skip_time || (receivers.data_evt.is_empty() && commands_empty);
+            let data_events_empty = receivers.data_evt.is_empty()
+                && data_coalescer
+                    .as_ref()
+                    .is_none_or(DataEventCoalescer::is_empty);
+            let poll_time = !skip_time || (data_events_empty && commands_empty);
             let poll_data = !skip_data || commands_empty;
 
             tokio::select! {
@@ -1655,16 +1668,17 @@ impl LiveNode {
                 // starvation). See module docs for design rationale.
                 _ = maintenance_timer.tick(), if is_running => {
                     let maintenance_start = dst::time::Instant::now();
-                    metrics.publish_queue_depths(
-                        RunnerChannelQueueDepths::from_receivers(
-                            receivers.time_evt,
-                            receivers.exec_evt,
-                            receivers.exec_cmd,
-                            receivers.data_evt,
-                            receivers.data_cmd,
-                        ),
-                        metrics_start.elapsed(),
+                    let mut depths = RunnerChannelQueueDepths::from_receivers(
+                        receivers.time_evt,
+                        receivers.exec_evt,
+                        receivers.exec_cmd,
+                        receivers.data_evt,
+                        receivers.data_cmd,
                     );
+                    if let Some(coalescer) = data_coalescer.as_ref() {
+                        depths.add_data_events(coalescer.pending_len());
+                    }
+                    metrics.publish_queue_depths(depths, metrics_start.elapsed());
 
                     if let Some(queue_monitor) = queue_monitor.as_mut() {
                         let transitions = queue_monitor.evaluate(metrics.snapshot());
@@ -1832,7 +1846,7 @@ impl LiveNode {
                         metrics_start,
                     );
                 }
-                Some(evt) = receivers.data_evt.recv(), if poll_data => {
+                Some(evt) = recv_data_event(receivers.data_evt, data_coalescer.as_mut()), if poll_data => {
                     skip_time = false;
                     skip_data = true;
                     let dispatch_start = dst::time::Instant::now();
@@ -1858,7 +1872,17 @@ impl LiveNode {
                         log::debug!("Residual data command: {cmd:?}");
                         residual_events += 1;
                     }
-                    AsyncRunner::handle_data_command(cmd);
+                    if let Some(coalescer) = data_coalescer.as_mut() {
+                        cmd.dispatch(|cmd| {
+                            coalescer.observe_data_command(&cmd);
+                            msgbus::send_data_command(
+                                MessagingSwitchboard::data_engine_execute(),
+                                cmd,
+                            );
+                        });
+                    } else {
+                        AsyncRunner::handle_data_command(cmd);
+                    }
                     record_runner_dispatch(
                         metrics,
                         SystemChannel::DataCommands,
@@ -1895,7 +1919,8 @@ impl LiveNode {
 
         let stop_result = self.finalize_stop().await;
 
-        let final_dispatch = dispatch_result.and_then(|()| Self::drain_final_channels(receivers));
+        let final_dispatch = dispatch_result
+            .and_then(|()| Self::drain_final_channels_with_coalescer(receivers, data_coalescer));
 
         // Disconnection and the final pass can latch a failure after the clients disconnect
         self.stop_strategies_after_dispatch_failure();
@@ -2626,14 +2651,21 @@ impl LiveNode {
     fn drain_final_channels(
         receivers: &mut RunnerReceivers<'_>,
     ) -> Result<(), actor::CallbackDispatchError> {
-        Self::drain_receivers(receivers, std::iter::empty(), || {
+        Self::drain_final_channels_with_coalescer(receivers, None)
+    }
+
+    fn drain_final_channels_with_coalescer(
+        receivers: &mut RunnerReceivers<'_>,
+        data_coalescer: Option<DataEventCoalescer>,
+    ) -> Result<(), actor::CallbackDispatchError> {
+        Self::drain_receivers(receivers, std::iter::empty(), data_coalescer, || {
             while drain_callback_batch()? {}
             Ok(())
         })
     }
 
     fn drain_channels(receivers: &mut RunnerReceivers<'_>) {
-        let Ok(()) = Self::drain_receivers(receivers, std::iter::empty(), || {
+        let Ok(()) = Self::drain_receivers(receivers, std::iter::empty(), None, || {
             Ok::<_, std::convert::Infallible>(())
         });
     }
@@ -2641,6 +2673,7 @@ impl LiveNode {
     fn drain_receivers<E>(
         receivers: &mut RunnerReceivers<'_>,
         deferred_exec_events: impl ExactSizeIterator<Item = DispatchMessage<ExecutionEvent>>,
+        data_coalescer: Option<DataEventCoalescer>,
         mut settle: impl FnMut() -> Result<(), E>,
     ) -> Result<(), E> {
         let metrics = receivers.metrics;
@@ -2651,6 +2684,9 @@ impl LiveNode {
             + deferred_exec_events.len()
             + receivers.exec_evt.len()
             + receivers.exec_cmd.len()
+            + data_coalescer
+                .as_ref()
+                .map_or(0, DataEventCoalescer::pending_len)
             + receivers.data_evt.len()
             + receivers.data_cmd.len();
         metrics.record_final_drain(pending, 0, false);
@@ -2678,6 +2714,13 @@ impl LiveNode {
 
         while receivers.system_cmd.try_recv().is_ok() {
             after_message()?;
+        }
+
+        if let Some(mut coalescer) = data_coalescer {
+            while let Some(evt) = coalescer.pop_next() {
+                AsyncRunner::dispatch_data_event(evt);
+                after_message()?;
+            }
         }
 
         while let Ok(evt) = receivers.data_evt.try_recv() {
