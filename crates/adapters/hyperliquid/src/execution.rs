@@ -45,7 +45,7 @@ use nautilus_core::{
     time::{AtomicTime, get_atomic_clock_realtime},
 };
 use nautilus_live::{
-    ExecutionClientCore, ExecutionEventEmitter, SocketControl,
+    ExecutionClientCore, ExecutionEventEmitter,
     execution::{
         context::OrderContext, failure::CommandFailure, reports::retain_order_status_reports,
     },
@@ -100,7 +100,7 @@ use crate::{
     },
     outcome_settlement::{OutcomeSettlementTracker, build_settlement_fills},
     websocket::{
-        ExecutionReport, NautilusWsMessage, USER_STREAMS_ENDPOINT,
+        ExecutionReport, NautilusWsMessage, USER_STREAMS_ENDPOINT, WsSelectMode,
         client::{HyperliquidWebSocketClient, PostRequestError},
         dispatch::{
             CorrectiveReduce, DispatchOutcome, WsDispatchState, dispatch_order_event,
@@ -471,12 +471,17 @@ impl HyperliquidExecutionClient {
             Some(core.account_id),
             config.transport_backend,
             proxy_url,
-        );
-        ws_client = ws_client.with_socket_control(SocketControl::new(
+        )
+        .with_ws_selection(
+            config.ws_select_candidates,
+            Duration::from_millis(config.ws_select_probe_ms),
+            WsSelectMode::ExecutionPost,
+        )
+        .with_socket_endpoint(
             core.client_id,
             Some(*HYPERLIQUID_VENUE),
             USER_STREAMS_ENDPOINT,
-        ));
+        );
         ws_client.set_post_timeout(Duration::from_secs(config.ws_post_timeout_secs));
 
         let clock = get_atomic_clock_realtime();

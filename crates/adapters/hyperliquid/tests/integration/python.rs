@@ -221,6 +221,75 @@ fn test_hyperliquid_data_config_accepts_instrument_provider() {
     });
 }
 
+#[rstest]
+fn test_hyperliquid_ws_select_python_config() {
+    use pyo3::exceptions::PyValueError;
+
+    Python::initialize();
+    Python::attach(|py| {
+        let module = register_hyperliquid_python_module(py);
+        for cls_name in [
+            "HyperliquidDataClientConfig",
+            "HyperliquidExecutionClientConfig",
+        ] {
+            let cls = module.getattr(cls_name).unwrap();
+
+            let default_obj = cls.call0().unwrap();
+            assert_eq!(
+                default_obj
+                    .getattr("ws_select_candidates")
+                    .unwrap()
+                    .extract::<usize>()
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                default_obj
+                    .getattr("ws_select_probe_ms")
+                    .unwrap()
+                    .extract::<u64>()
+                    .unwrap(),
+                2500
+            );
+
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("ws_select_candidates", 6_usize).unwrap();
+            kwargs.set_item("ws_select_probe_ms", 1800_u64).unwrap();
+            let configured = cls.call((), Some(&kwargs)).unwrap();
+            assert_eq!(
+                configured
+                    .getattr("ws_select_candidates")
+                    .unwrap()
+                    .extract::<usize>()
+                    .unwrap(),
+                6
+            );
+            assert_eq!(
+                configured
+                    .getattr("ws_select_probe_ms")
+                    .unwrap()
+                    .extract::<u64>()
+                    .unwrap(),
+                1800
+            );
+
+            for bad_candidates in [0_usize, 13_usize] {
+                let bad = PyDict::new(py);
+                bad.set_item("ws_select_candidates", bad_candidates)
+                    .unwrap();
+                let err = cls.call((), Some(&bad)).unwrap_err();
+                assert!(err.is_instance_of::<PyValueError>(py));
+            }
+            for bad_probe_ms in [99_u64, 15_001_u64] {
+                let bad = PyDict::new(py);
+                bad.set_item("ws_select_probe_ms", bad_probe_ms).unwrap();
+                let err = cls.call((), Some(&bad)).unwrap_err();
+                assert!(err.is_instance_of::<PyValueError>(py));
+            }
+        }
+    });
+}
+
 fn obj<'py>(py: Python<'py>, value: impl IntoPyObjectExt<'py>) -> Py<PyAny> {
     value
         .into_py_any(py)

@@ -139,6 +139,12 @@ pub struct HyperliquidDataClientConfig {
     /// Filters that select the data client's instrument universe.
     #[builder(default)]
     pub instrument_provider: InstrumentProviderConfig,
+    /// Number of candidate WebSocket connections to race at startup (`1` disables selection).
+    #[builder(default = 1)]
+    pub ws_select_candidates: usize,
+    /// Probe duration in milliseconds when selecting among multiple WebSocket candidates.
+    #[builder(default = 2500)]
+    pub ws_select_probe_ms: u64,
 }
 
 #[cfg(feature = "python")]
@@ -158,6 +164,8 @@ nautilus_core::impl_pyo3_config_getters!(HyperliquidDataClientConfig {
     stale_stream_max_targeted_resubscribes: u32,
     book_snapshot_timeout_secs: u64,
     instrument_provider: InstrumentProviderConfig,
+    ws_select_candidates: usize,
+    ws_select_probe_ms: u64,
 });
 
 impl Default for HyperliquidDataClientConfig {
@@ -291,6 +299,12 @@ pub struct HyperliquidExecutionClientConfig {
     /// Refreshes every third of the timeout while the execution WebSocket is active.
     /// `None` leaves the venue schedule unchanged. Shutdown stops refreshing without clearing it.
     pub scheduled_cancel_timeout_secs: Option<u64>,
+    /// Number of candidate WebSocket connections to race at startup (`1` disables selection).
+    #[builder(default = 1)]
+    pub ws_select_candidates: usize,
+    /// Probe duration in milliseconds when selecting among multiple WebSocket candidates.
+    #[builder(default = 2500)]
+    pub ws_select_probe_ms: u64,
 }
 
 #[cfg(feature = "python")]
@@ -313,6 +327,8 @@ nautilus_core::impl_pyo3_config_getters!(HyperliquidExecutionClientConfig {
     ws_post_timeout_secs: u64,
     transport_backend: TransportBackend,
     scheduled_cancel_timeout_secs: Option<u64>,
+    ws_select_candidates: usize,
+    ws_select_probe_ms: u64,
 });
 
 impl Default for HyperliquidExecutionClientConfig {
@@ -490,6 +506,31 @@ transport_backend = "tungstenite"
         assert_eq!(config.stale_stream_recovery_cooldown_secs, 120);
         assert_eq!(config.stale_stream_max_targeted_resubscribes, 3);
         assert_eq!(config.book_snapshot_timeout_secs, 10);
+        assert_eq!(config.ws_select_candidates, 1);
+        assert_eq!(config.ws_select_probe_ms, 2500);
+    }
+
+    #[rstest]
+    fn test_ws_select_config_toml_round_trip() {
+        let data_cfg: HyperliquidDataClientConfig = toml::from_str(
+            "
+ws_select_candidates = 6
+ws_select_probe_ms = 1800
+",
+        )
+        .unwrap();
+        assert_eq!(data_cfg.ws_select_candidates, 6);
+        assert_eq!(data_cfg.ws_select_probe_ms, 1800);
+
+        let exec_cfg: HyperliquidExecutionClientConfig = toml::from_str(
+            "
+ws_select_candidates = 4
+ws_select_probe_ms = 1200
+",
+        )
+        .unwrap();
+        assert_eq!(exec_cfg.ws_select_candidates, 4);
+        assert_eq!(exec_cfg.ws_select_probe_ms, 1200);
     }
 
     #[rstest]
@@ -539,6 +580,8 @@ book_snapshot_timeout_secs = 4
             config.outcome_settlement_poll_secs,
             expected.outcome_settlement_poll_secs,
         );
+        assert_eq!(config.ws_select_candidates, 1);
+        assert_eq!(config.ws_select_probe_ms, 2500);
     }
 
     #[rstest]

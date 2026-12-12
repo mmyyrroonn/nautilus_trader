@@ -26,6 +26,23 @@ use crate::{
     config::{HyperliquidDataClientConfig, HyperliquidExecutionClientConfig},
 };
 
+fn validated_ws_selection(
+    candidates: Option<usize>,
+    probe_ms: Option<u64>,
+    default_candidates: usize,
+    default_probe_ms: u64,
+) -> PyResult<(usize, u64)> {
+    let candidates = candidates.unwrap_or(default_candidates);
+    if !(1..=12).contains(&candidates) {
+        return Err(to_pyvalue_err("ws_select_candidates must be in 1..=12"));
+    }
+    let probe_ms = probe_ms.unwrap_or(default_probe_ms);
+    if !(100..=15_000).contains(&probe_ms) {
+        return Err(to_pyvalue_err("ws_select_probe_ms must be in 100..=15_000"));
+    }
+    Ok((candidates, probe_ms))
+}
+
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl HyperliquidDataClientConfig {
@@ -59,6 +76,8 @@ impl HyperliquidDataClientConfig {
         book_snapshot_timeout_secs = None,
         book_feed = None,
         instrument_provider = None,
+        ws_select_candidates = None,
+        ws_select_probe_ms = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -80,6 +99,8 @@ impl HyperliquidDataClientConfig {
         book_snapshot_timeout_secs: Option<u64>,
         book_feed: Option<String>,
         instrument_provider: Option<InstrumentProviderConfig>,
+        ws_select_candidates: Option<usize>,
+        ws_select_probe_ms: Option<u64>,
     ) -> PyResult<Self> {
         let defaults = Self::default();
         let book_feed = book_feed
@@ -87,6 +108,12 @@ impl HyperliquidDataClientConfig {
             .transpose()
             .map_err(|_| to_pyvalue_err("book_feed must be 'l2Book' or 'l2'"))?
             .unwrap_or(defaults.book_feed);
+        let (ws_select_candidates, ws_select_probe_ms) = validated_ws_selection(
+            ws_select_candidates,
+            ws_select_probe_ms,
+            defaults.ws_select_candidates,
+            defaults.ws_select_probe_ms,
+        )?;
 
         Ok(Self {
             private_key: private_key.map(SecretString::from),
@@ -115,6 +142,8 @@ impl HyperliquidDataClientConfig {
                 .unwrap_or(defaults.update_instruments_interval_mins),
             transport_backend: transport_backend.unwrap_or(defaults.transport_backend),
             instrument_provider: instrument_provider.unwrap_or_default(),
+            ws_select_candidates,
+            ws_select_probe_ms,
         })
     }
 
@@ -160,6 +189,8 @@ impl HyperliquidExecutionClientConfig {
         transport_backend = None,
         scheduled_cancel_timeout_secs = None,
         product_types = None,
+        ws_select_candidates = None,
+        ws_select_probe_ms = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -183,9 +214,17 @@ impl HyperliquidExecutionClientConfig {
         transport_backend: Option<TransportBackend>,
         scheduled_cancel_timeout_secs: Option<u64>,
         product_types: Option<Vec<crate::common::enums::HyperliquidProductType>>,
-    ) -> Self {
+        ws_select_candidates: Option<usize>,
+        ws_select_probe_ms: Option<u64>,
+    ) -> PyResult<Self> {
         let defaults = Self::default();
-        Self {
+        let (ws_select_candidates, ws_select_probe_ms) = validated_ws_selection(
+            ws_select_candidates,
+            ws_select_probe_ms,
+            defaults.ws_select_candidates,
+            defaults.ws_select_probe_ms,
+        )?;
+        Ok(Self {
             account_id: account_id.unwrap_or(defaults.account_id),
             private_key: private_key.map(SecretString::from),
             vault_address,
@@ -210,7 +249,9 @@ impl HyperliquidExecutionClientConfig {
             outcome_settlement_poll_secs: defaults.outcome_settlement_poll_secs,
             scheduled_cancel_timeout_secs,
             product_types: product_types.unwrap_or(defaults.product_types),
-        }
+            ws_select_candidates,
+            ws_select_probe_ms,
+        })
     }
 
     #[getter]

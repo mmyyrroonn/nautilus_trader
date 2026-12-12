@@ -43,7 +43,7 @@ use nautilus_live::{
 use nautilus_model::{
     data::BarType,
     enums::{OrderSide, OrderType, TimeInForce},
-    identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, Venue, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     reports::OrderStatusReport,
@@ -104,6 +104,7 @@ use crate::{
         },
         post::{PostIds, PostRouter},
         rate_limits::{WebSocketRateLimits, shared_websocket_limits},
+        select::{SocketEndpointPublisher, WsSelectMode},
         trades::{TradeStreamRegistry, TradeStreamUse},
     },
 };
@@ -165,6 +166,10 @@ pub struct HyperliquidWebSocketClient {
     proxy_url: Option<SecretString>,
     socket_sink: Option<SocketStateSink>,
     socket_control: Option<SocketControl>,
+    socket_endpoint: Option<SocketEndpointPublisher>,
+    ws_select_candidates: usize,
+    ws_select_probe_duration: Duration,
+    ws_select_mode: WsSelectMode,
 }
 
 impl Clone for HyperliquidWebSocketClient {
@@ -201,6 +206,10 @@ impl Clone for HyperliquidWebSocketClient {
             proxy_url: self.proxy_url.clone(),
             socket_sink: self.socket_sink.clone(),
             socket_control: self.socket_control.clone(),
+            socket_endpoint: self.socket_endpoint.clone(),
+            ws_select_candidates: self.ws_select_candidates,
+            ws_select_probe_duration: self.ws_select_probe_duration,
+            ws_select_mode: self.ws_select_mode,
         }
     }
 }
@@ -278,7 +287,26 @@ impl HyperliquidWebSocketClient {
             proxy_url: proxy_url.map(SecretString::from),
             socket_sink: None,
             socket_control: None,
+            socket_endpoint: None,
+            ws_select_candidates: 1,
+            ws_select_probe_duration: Duration::from_millis(2_500),
+            ws_select_mode: WsSelectMode::MarketData,
         }
+    }
+
+    /// Configures startup multi-WebSocket probing and fastest-connection selection.
+    #[must_use]
+    pub fn with_ws_selection(
+        mut self,
+        candidates: usize,
+        probe_duration: Duration,
+        mode: WsSelectMode,
+    ) -> Self {
+        self.ws_select_candidates = candidates.clamp(1, 12);
+        self.ws_select_probe_duration =
+            probe_duration.clamp(Duration::from_millis(100), Duration::from_millis(15_000));
+        self.ws_select_mode = mode;
+        self
     }
 
     /// Configures socket state reporting for the underlying transport.
@@ -293,6 +321,18 @@ impl HyperliquidWebSocketClient {
     pub(crate) fn with_socket_control(mut self, control: SocketControl) -> Self {
         self.socket_control = Some(control);
         self
+    }
+
+    /// Configures live node socket state reporting and reconnect control for one endpoint.
+    #[must_use]
+    pub(crate) fn with_socket_endpoint(
+        mut self,
+        client_id: ClientId,
+        venue: Option<Venue>,
+        endpoint: &'static str,
+    ) -> Self {
+        self.socket_endpoint = Some(SocketEndpointPublisher::new(client_id, venue, endpoint));
+        self.with_socket_control(SocketControl::new(client_id, venue, endpoint))
     }
 
     /// Establishes the WebSocket connection and waits for the message handler to initialize.
@@ -353,31 +393,63 @@ impl HyperliquidWebSocketClient {
             max_message_size_bytes: None,
             max_frame_size_bytes: None,
         };
-        let connection_rate_keys: Arc<[Ustr]> = Arc::from([self.rate_limits.connection_key()]);
-        let client_result = WebSocketClient::builder()
-            .config(cfg)
-            .message_handler(message_handler)
-            .rate_limiter(Arc::clone(&self.rate_limits.messages))
-            .connection_rate_limiter(Arc::clone(&self.rate_limits.connections))
-            .connection_rate_keys(connection_rate_keys)
-            .maybe_state_sink(
-                self.socket_control
-                    .as_ref()
-                    .map(SocketControl::sink)
-                    .or_else(|| self.socket_sink.clone()),
-            )
-            .connect()
-            .await;
-        let client = match client_result {
-            Ok(client) => client,
-            Err(e) => {
-                self.connection_permit.lock().take();
-                return Err(e.into());
+        let used_selection = self.ws_select_candidates > 1;
+        let (client, winner_promoter) = if used_selection {
+            if self.socket_endpoint.is_none() && self.socket_sink.is_some() {
+                log::debug!(
+                    "Multi-WS selection isolates probe sockets from raw SocketStateSink; \
+                     use SocketControl endpoint wiring for selected-socket state events"
+                );
             }
+            match super::select::connect_and_select_ws(
+                &cfg,
+                &self.rate_limits,
+                self.socket_endpoint.as_ref(),
+                message_handler,
+                self.ws_select_candidates,
+                self.ws_select_probe_duration,
+                self.ws_select_mode,
+            )
+            .await
+            {
+                Ok(selected) => selected,
+                Err(e) => {
+                    self.connection_permit.lock().take();
+                    return Err(e);
+                }
+            }
+        } else {
+            if let Some(endpoint) = &self.socket_endpoint {
+                endpoint.invalidate();
+            }
+            let connection_rate_keys: Arc<[Ustr]> = Arc::from([self.rate_limits.connection_key()]);
+            let client_result = WebSocketClient::builder()
+                .config(cfg)
+                .message_handler(message_handler)
+                .rate_limiter(Arc::clone(&self.rate_limits.messages))
+                .connection_rate_limiter(Arc::clone(&self.rate_limits.connections))
+                .connection_rate_keys(connection_rate_keys)
+                .maybe_state_sink(
+                    self.socket_control
+                        .as_ref()
+                        .map(SocketControl::sink)
+                        .or_else(|| self.socket_sink.clone()),
+                )
+                .connect()
+                .await;
+            let client = match client_result {
+                Ok(client) => client,
+                Err(e) => {
+                    self.connection_permit.lock().take();
+                    return Err(e.into());
+                }
+            };
+            (client, None)
         };
 
-        if let Some(control) = &self.socket_control {
-            let handle = client.reconnect_handle();
+        let reconnect_handle = client.reconnect_handle();
+        if !used_selection && let Some(control) = &self.socket_control {
+            let handle = reconnect_handle.clone();
             control.register(move || handle.request_reconnect());
         }
 
@@ -561,6 +633,16 @@ impl HyperliquidWebSocketClient {
         self.wait_for_initialization(initialized_rx, connection_mode)
             .await?;
 
+        if used_selection {
+            if let Some(control) = &self.socket_control {
+                let _ = control.sink();
+                control.register(move || reconnect_handle.request_reconnect());
+            }
+            if let Some(promoter) = winner_promoter {
+                promoter.promote();
+            }
+        }
+
         log::debug!("Hyperliquid WebSocket connected: {}", self.url.origin());
 
         Ok(())
@@ -627,6 +709,9 @@ impl HyperliquidWebSocketClient {
         if let Some(control) = &self.socket_control {
             control.deregister();
         }
+        if let Some(endpoint) = &self.socket_endpoint {
+            endpoint.invalidate();
+        }
         self.connection_mode
             .store(Arc::new(AtomicU8::new(ConnectionMode::Closed as u8)));
         self.signal.store(false, Ordering::Relaxed);
@@ -644,6 +729,9 @@ impl HyperliquidWebSocketClient {
 
         if let Some(control) = &self.socket_control {
             control.deregister();
+        }
+        if let Some(endpoint) = &self.socket_endpoint {
+            endpoint.invalidate();
         }
         self.signal.store(true, Ordering::Relaxed);
 
@@ -2701,6 +2789,9 @@ impl Drop for HyperliquidWebSocketClient {
 
             if let Some(control) = &self.socket_control {
                 control.deregister();
+            }
+            if let Some(endpoint) = &self.socket_endpoint {
+                endpoint.invalidate();
             }
         }
     }

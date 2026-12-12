@@ -47,6 +47,7 @@ pub(super) struct WebSocketRateLimits {
     pub(super) messages: Arc<NetworkRateLimiter>,
     pub(super) connections: Arc<NetworkRateLimiter>,
     pub(super) connection_slots: Arc<tokio::sync::Semaphore>,
+    pub(super) selection_lock: Arc<tokio::sync::Mutex<()>>,
     pub(super) post_slots: Arc<tokio::sync::Semaphore>,
     subscriptions: Mutex<SubscriptionCounts>,
 }
@@ -76,6 +77,7 @@ impl WebSocketRateLimits {
                 HYPERLIQUID_WS_CONNECTIONS_PER_MINUTE,
             )),
             connection_slots: Arc::new(tokio::sync::Semaphore::new(HYPERLIQUID_WS_CONNECTIONS_MAX)),
+            selection_lock: Arc::new(tokio::sync::Mutex::new(())),
             post_slots: Arc::new(tokio::sync::Semaphore::new(
                 HYPERLIQUID_WS_POST_INFLIGHT_MAX,
             )),
