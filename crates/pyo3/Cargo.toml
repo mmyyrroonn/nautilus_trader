@@ -41,6 +41,7 @@ adapters = [
   "dep:nautilus-kraken",
   "dep:nautilus-lighter",
   "dep:nautilus-okx",
+  "dep:nautilus-ondo",
   "dep:nautilus-polymarket",
   "dep:nautilus-sandbox",
   "dep:nautilus-tardis",
@@ -90,6 +91,7 @@ extension-module = [
   "nautilus-live/extension-module",
   "nautilus-model/extension-module",
   "nautilus-okx?/extension-module",
+  "nautilus-ondo?/extension-module",
   "nautilus-portfolio/extension-module",
   "nautilus-polymarket?/extension-module",
   "nautilus-sandbox?/extension-module",
@@ -120,6 +122,7 @@ high-precision = [
   "nautilus-kraken?/high-precision",
   "nautilus-lighter?/high-precision",
   "nautilus-okx?/high-precision",
+  "nautilus-ondo?/high-precision",
   "nautilus-polymarket?/high-precision",
   "nautilus-sandbox?/high-precision",
   "nautilus-tardis?/high-precision",
@@ -197,6 +200,7 @@ nautilus-kalshi = { workspace = true, optional = true, features = ["python"] }
 nautilus-kraken = { workspace = true, optional = true, features = ["python"] }
 nautilus-lighter = { workspace = true, optional = true, features = ["python"] }
 nautilus-okx = { workspace = true, optional = true, features = ["python"] }
+nautilus-ondo = { workspace = true, optional = true, features = ["python"] }
 nautilus-polymarket = { workspace = true, optional = true, features = [
   "python",
 ] }
