@@ -665,6 +665,8 @@ class LiveDataEngineConfig:
     @property
     def buffer_deltas(self) -> bool: ...
     @property
+    def coalesce_book_deltas(self) -> bool: ...
+    @property
     def emit_quotes_from_book(self) -> bool: ...
     @property
     def emit_quotes_from_book_depths(self) -> bool: ...
@@ -687,6 +689,7 @@ class LiveDataEngineConfig:
         external_clients: typing.Sequence[model.ClientId] | None = None,
         debug: bool | None = None,
         time_bars_time_zone: str | None = None,
+        coalesce_book_deltas: bool | None = None,
     ) -> LiveDataEngineConfig: ...
 
 @typing.final

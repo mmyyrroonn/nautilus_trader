@@ -3946,6 +3946,194 @@ fn test_submit_order_below_min_notional_respects_reduce_only(
     }
 }
 
+#[rstest]
+#[case::not_reduce_only(false, true)]
+#[case::reduce_only(true, false)]
+fn test_submit_order_below_min_quantity_respects_reduce_only(
+    #[case] reduce_only: bool,
+    #[case] expect_denied: bool,
+    mut instrument_eth_usdt: InstrumentAny,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
+    mut simple_cache: Cache,
+) {
+    let InstrumentAny::CryptoPerpetual(instrument) = &mut instrument_eth_usdt else {
+        unreachable!();
+    };
+    instrument.min_quantity = Some(Quantity::from("0.010"));
+
+    simple_cache
+        .add_instrument(instrument_eth_usdt.clone())
+        .unwrap();
+    let mut margin_account = margin_account_with_usdt_balance("1000 USDT", "0 USDT", "1000 USDT");
+    margin_account.set_default_leverage(dec!(10));
+    simple_cache
+        .add_account(AccountAny::Margin(margin_account))
+        .unwrap();
+
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument_eth_usdt.id())
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("0.001"))
+        .price(Price::from("20000.00"))
+        .reduce_only(reduce_only)
+        .build();
+    simple_cache
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+
+    let mut risk_engine =
+        get_risk_engine(Some(Rc::new(RefCell::new(simple_cache))), None, None, false);
+    let command = submit_order_command(&order);
+    risk_engine.execute(command.clone());
+
+    let events = get_process_order_event_handler_messages(&process_order_event_handler);
+    let commands = get_execute_order_event_handler_messages(&execute_order_event_handler);
+
+    if expect_denied {
+        let reason = OrderDeniedReason::QuantityBelowMinimum {
+            effective_quantity: Quantity::from("0.001"),
+            min_quantity: Quantity::from("0.010"),
+        };
+        assert_eq!(events.len(), 1);
+        assert_submit_denied(&events[0], &order, &reason.to_string());
+        assert!(commands.is_empty());
+    } else {
+        assert!(events.is_empty());
+        assert_eq!(commands, vec![command]);
+    }
+}
+
+#[rstest]
+fn test_submit_reduce_only_order_above_max_quantity_denied(
+    mut instrument_eth_usdt: InstrumentAny,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
+    mut simple_cache: Cache,
+) {
+    let InstrumentAny::CryptoPerpetual(instrument) = &mut instrument_eth_usdt else {
+        unreachable!();
+    };
+    instrument.min_quantity = Some(Quantity::from("0.010"));
+    instrument.max_quantity = Some(Quantity::from("1.000"));
+
+    simple_cache
+        .add_instrument(instrument_eth_usdt.clone())
+        .unwrap();
+    let mut margin_account = margin_account_with_usdt_balance("10000 USDT", "0 USDT", "10000 USDT");
+    margin_account.set_default_leverage(dec!(10));
+    simple_cache
+        .add_account(AccountAny::Margin(margin_account))
+        .unwrap();
+
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument_eth_usdt.id())
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("2.000"))
+        .price(Price::from("100.00"))
+        .reduce_only(true)
+        .build();
+    simple_cache
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+
+    let mut risk_engine =
+        get_risk_engine(Some(Rc::new(RefCell::new(simple_cache))), None, None, false);
+    risk_engine.execute(submit_order_command(&order));
+
+    let events = get_process_order_event_handler_messages(&process_order_event_handler);
+    let reason = OrderDeniedReason::QuantityExceedsMaximum {
+        effective_quantity: Quantity::from("2.000"),
+        max_quantity: Quantity::from("1.000"),
+    };
+    assert_eq!(events.len(), 1);
+    assert_submit_denied(&events[0], &order, &reason.to_string());
+    assert!(get_execute_order_event_handler_messages(&execute_order_event_handler).is_empty());
+}
+
+#[rstest]
+#[case::below_min_non_reduce_only(
+    false,
+    "0.050",
+    Some("0.001"),
+    None,
+    Some(OrderDeniedReason::QuantityBelowMinimum {
+        effective_quantity: Quantity::from("0.001"),
+        min_quantity: Quantity::from("0.010"),
+    }),
+)]
+#[case::below_min_reduce_only(true, "0.050", Some("0.001"), None, None)]
+#[case::price_only_cached_below_min_reduce_only(true, "0.005", None, Some("20001.00"), None)]
+#[case::above_max_reduce_only(
+    true,
+    "0.050",
+    Some("2.000"),
+    None,
+    Some(OrderDeniedReason::QuantityExceedsMaximum {
+        effective_quantity: Quantity::from("2.000"),
+        max_quantity: Quantity::from("1.000"),
+    }),
+)]
+fn test_modify_order_quantity_bounds_respect_reduce_only(
+    #[case] reduce_only: bool,
+    #[case] initial_quantity: &str,
+    #[case] new_quantity: Option<&str>,
+    #[case] new_price: Option<&str>,
+    #[case] expected_denial: Option<OrderDeniedReason>,
+    mut instrument_eth_usdt: InstrumentAny,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
+) {
+    let InstrumentAny::CryptoPerpetual(instrument) = &mut instrument_eth_usdt else {
+        unreachable!();
+    };
+    instrument.min_quantity = Some(Quantity::from("0.010"));
+    instrument.max_quantity = Some(Quantity::from("1.000"));
+
+    let account_id = AccountId::from("BINANCE-001");
+    let order = accept_order(
+        OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument_eth_usdt.id())
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from(initial_quantity))
+            .price(Price::from("20000.00"))
+            .reduce_only(reduce_only)
+            .build(),
+        account_id,
+    );
+
+    let mut cache = Cache::default();
+    cache.add_instrument(instrument_eth_usdt).unwrap();
+    let mut margin_account =
+        margin_account_with_usdt_balance("100000 USDT", "0 USDT", "100000 USDT");
+    margin_account.set_default_leverage(dec!(10));
+    cache
+        .add_account(AccountAny::Margin(margin_account))
+        .unwrap();
+    cache.add_order(order.clone(), None, None, true).unwrap();
+
+    let mut risk_engine = get_risk_engine(Some(Rc::new(RefCell::new(cache))), None, None, false);
+    let command = TradingCommand::ModifyOrder(modify_command(
+        &order,
+        new_quantity.map(Quantity::from),
+        new_price.map(Price::from),
+        None,
+    ));
+    risk_engine.execute(command.clone());
+
+    let events = get_process_order_event_handler_messages(&process_order_event_handler);
+    let commands = get_execute_order_event_handler_messages(&execute_order_event_handler);
+
+    if let Some(reason) = expected_denial {
+        assert_modify_denied(&events, std::slice::from_ref(&order), &reason.to_string());
+        assert!(commands.is_empty());
+        assert_cached_order_unchanged(&risk_engine, &order);
+    } else {
+        assert!(events.is_empty());
+        assert_eq!(commands, vec![command]);
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum ClosePositionBound {
     MinQuantity,
