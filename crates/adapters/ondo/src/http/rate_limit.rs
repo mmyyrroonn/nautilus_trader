@@ -17,7 +17,9 @@
 //!
 //! The historical one-request-per-second default was a local integration precaution,
 //! not a venue limit. Production defaults to no fixed pacing. Explicit quotas remain
-//! available to callers. HTTP 429 cooldowns apply to all clients of one environment.
+//! available to callers. Reactive HTTP 429 cooldowns are isolated per venue rate lane
+//! (`Read`, `OrderCreate`, `OrderCancel`), while explicit [`OndoRateBudget::defer`]
+//! and [`OndoRateBudget::with_quota`] remain global across all lanes of one environment.
 //! Cancel requests precede reductions/reconciliation, which precede ordinary requests;
 //! priority does not bypass a venue cooldown or a caller-specified quota.
 
@@ -91,6 +93,133 @@ pub enum OndoRequestPriority {
     Cancel,
 }
 
+/// The venue REST rate-limit lane a request draws on for reactive HTTP 429 cooldowns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OndoRateLane {
+    /// Market metadata, account reads, reconciliation and single-order lookups.
+    Read,
+    /// Single and batch order creation (`POST /v1/perps/orders...`).
+    OrderCreate,
+    /// Order cancellations (`DELETE /v1/perps/orders...`).
+    OrderCancel,
+}
+
+impl OndoRateLane {
+    const fn index(self) -> usize {
+        match self {
+            Self::Read => 0,
+            Self::OrderCreate => 1,
+            Self::OrderCancel => 2,
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::OrderCreate => "order_create",
+            Self::OrderCancel => "order_cancel",
+        }
+    }
+}
+
+/// Per-lane reactive cooldown and priority wait queue.
+///
+/// Keeping one gate per lane lets an unpaced client sleep through a `Read` 429 cooldown without
+/// holding any lock that `OrderCreate` or `OrderCancel` waits on.
+#[derive(Debug, Default)]
+struct LaneGate {
+    waiters: AsyncMutex<()>,
+    priority_waiters: AtomicUsize,
+    priority_changed: Notify,
+    cancel_waiters: AtomicUsize,
+    cooldown: Mutex<Option<tokio::time::Instant>>,
+}
+
+impl LaneGate {
+    fn defer_until(&self, until: tokio::time::Instant) {
+        let mut current = self.cooldown.lock().unwrap_or_else(PoisonError::into_inner);
+        *current = Some(current.map_or(until, |old| old.max(until)));
+        drop(current);
+        self.priority_changed.notify_waiters();
+    }
+
+    fn is_deferred(&self) -> bool {
+        let until = *self.cooldown.lock().unwrap_or_else(PoisonError::into_inner);
+        until.is_some_and(|until| until > tokio::time::Instant::now())
+    }
+
+    fn higher_waiting(&self, priority: OndoRequestPriority) -> bool {
+        (priority != OndoRequestPriority::Cancel
+            && self.cancel_waiters.load(Ordering::Acquire) != 0)
+            || (priority == OndoRequestPriority::Normal
+                && self.priority_waiters.load(Ordering::Acquire) != 0)
+    }
+
+    async fn wait_cooldown_until_expired(&self) {
+        loop {
+            let until = *self.cooldown.lock().unwrap_or_else(PoisonError::into_inner);
+            match until {
+                Some(until) if until > tokio::time::Instant::now() => {
+                    tokio::time::sleep_until(until).await;
+                }
+                _ => break,
+            }
+        }
+    }
+
+    async fn wait_cooldown(&self, priority: OndoRequestPriority) {
+        if !self.is_deferred() && !self.higher_waiting(priority) {
+            return;
+        }
+
+        let count = match priority {
+            OndoRequestPriority::Normal => None,
+            OndoRequestPriority::High => Some(&self.priority_waiters),
+            OndoRequestPriority::Cancel => Some(&self.cancel_waiters),
+        };
+        let _registration = count.map(|count| {
+            count.fetch_add(1, Ordering::AcqRel);
+            self.priority_changed.notify_waiters();
+            LanePriorityRegistration {
+                count,
+                changed: &self.priority_changed,
+            }
+        });
+
+        loop {
+            let changed = self.priority_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.higher_waiting(priority) {
+                changed.await;
+                continue;
+            }
+            let turn = self.waiters.lock().await;
+            if self.higher_waiting(priority) {
+                drop(turn);
+                continue;
+            }
+            tokio::select! {
+                biased;
+                () = &mut changed => { drop(turn); }
+                () = self.wait_cooldown_until_expired() => { return; }
+            }
+        }
+    }
+}
+
+struct LanePriorityRegistration<'a> {
+    count: &'a AtomicUsize,
+    changed: &'a Notify,
+}
+
+impl Drop for LanePriorityRegistration<'_> {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::AcqRel);
+        self.changed.notify_waiters();
+    }
+}
+
 /// The shared REST budget for one adapter environment.
 ///
 /// Cloning shares the budget; constructing a second one creates an independent budget. A
@@ -99,7 +228,7 @@ pub enum OndoRequestPriority {
 #[derive(Clone, Debug)]
 pub struct OndoRateBudget {
     limiter: Arc<RateLimiter<Ustr, MonotonicClock>>,
-    /// FIFO turnstile for waiters on the single shared bucket.
+    /// FIFO turnstile for waiters on the single shared paced quota.
     ///
     /// The limiter preserves the rate but does not promise which awakened waiter wins the next
     /// slot. Without one queue, a periodic reconciliation pass can repeatedly overtake an order
@@ -108,7 +237,7 @@ pub struct OndoRateBudget {
     priority_waiters: Arc<AtomicUsize>,
     priority_changed: Arc<Notify>,
     cancel_waiters: Arc<AtomicUsize>,
-    cooldown: Arc<Mutex<Option<tokio::time::Instant>>>,
+    lanes: Arc<[LaneGate; 3]>,
     paced: bool,
 }
 
@@ -119,7 +248,7 @@ impl Default for OndoRateBudget {
 }
 
 impl OndoRateBudget {
-    /// Creates an independent unpaced budget with shared reactive cooldowns.
+    /// Creates an independent unpaced budget with shared per-lane reactive cooldowns.
     #[must_use]
     pub fn new() -> Self {
         let mut budget = Self::with_quota(*ONDO_REST_QUOTA);
@@ -141,7 +270,11 @@ impl OndoRateBudget {
             priority_waiters: Arc::new(AtomicUsize::new(0)),
             priority_changed: Arc::new(Notify::new()),
             cancel_waiters: Arc::new(AtomicUsize::new(0)),
-            cooldown: Arc::new(Mutex::new(None)),
+            lanes: Arc::new([
+                LaneGate::default(),
+                LaneGate::default(),
+                LaneGate::default(),
+            ]),
             paced: true,
         }
     }
@@ -150,17 +283,25 @@ impl OndoRateBudget {
     ///
     /// Two budgets are the same budget exactly when this returns the same [`Arc`]. The handle is
     /// exposed for a transport that meters its own requests and for tests that need to prove the
-    /// sharing; every request this adapter makes still goes through [`Self::acquire`].
+    /// sharing; every request this adapter makes still goes through [`Self::acquire_lane`].
     #[must_use]
     pub fn limiter(&self) -> &Arc<RateLimiter<Ustr, MonotonicClock>> {
         &self.limiter
     }
 
-    /// Extends the shared cooldown after a venue rate-limit response.
+    /// Extends the shared cooldown across all lanes.
     pub fn defer(&self, duration: Duration) {
         let until = tokio::time::Instant::now() + duration;
-        let mut current = self.cooldown.lock().unwrap_or_else(PoisonError::into_inner);
-        *current = Some(current.map_or(until, |old| old.max(until)));
+        for lane in &*self.lanes {
+            lane.defer_until(until);
+        }
+        self.priority_changed.notify_waiters();
+    }
+
+    /// Extends the reactive cooldown for a single venue rate lane after an HTTP 429 response.
+    pub fn defer_lane(&self, lane: OndoRateLane, duration: Duration) {
+        let until = tokio::time::Instant::now() + duration;
+        self.lanes[lane.index()].defer_until(until);
         self.priority_changed.notify_waiters();
     }
 
@@ -171,25 +312,7 @@ impl OndoRateBudget {
                 && self.priority_waiters.load(Ordering::Acquire) != 0)
     }
 
-    async fn ready(&self) {
-        loop {
-            let until = *self.cooldown.lock().unwrap_or_else(PoisonError::into_inner);
-            match until {
-                Some(until) if until > tokio::time::Instant::now() => {
-                    tokio::time::sleep_until(until).await;
-                }
-                _ => break,
-            }
-        }
-        if self.paced {
-            self.limiter
-                .await_keys_ready(Some(&[Ustr::from(ONDO_REST_BUCKET)]))
-                .await;
-        }
-    }
-
-    /// Waits for shared cooldown/quota availability, allowing cancels to preempt waiters.
-    pub async fn acquire(&self, priority: OndoRequestPriority) {
+    async fn acquire_paced_slot(&self, lane: &LaneGate, priority: OndoRequestPriority) -> bool {
         let count = match priority {
             OndoRequestPriority::Normal => None,
             OndoRequestPriority::High => Some(&self.priority_waiters),
@@ -207,21 +330,54 @@ impl OndoRateBudget {
             let changed = self.priority_changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
+            if lane.is_deferred() {
+                return false;
+            }
             if self.higher_waiting(priority) {
                 changed.await;
                 continue;
             }
             let turn = self.waiters.lock().await;
+            if lane.is_deferred() {
+                drop(turn);
+                return false;
+            }
             if self.higher_waiting(priority) {
                 drop(turn);
                 continue;
             }
+            let bucket = [Ustr::from(ONDO_REST_BUCKET)];
             tokio::select! {
                 biased;
                 () = &mut changed => { drop(turn); }
-                () = self.ready() => { return; }
+                () = self.limiter.await_keys_ready(Some(&bucket)) => {
+                    return true;
+                }
             }
         }
+    }
+
+    /// Waits for lane cooldown and optional shared quota availability, allowing cancels to preempt
+    /// waiters.
+    pub async fn acquire_lane(&self, lane: OndoRateLane, priority: OndoRequestPriority) {
+        let lane_gate = &self.lanes[lane.index()];
+        if !self.paced {
+            lane_gate.wait_cooldown(priority).await;
+            return;
+        }
+
+        loop {
+            lane_gate.wait_cooldown(priority).await;
+            if self.acquire_paced_slot(lane_gate, priority).await {
+                return;
+            }
+        }
+    }
+
+    /// Waits for shared cooldown/quota availability on the read lane, allowing cancels to preempt
+    /// waiters.
+    pub async fn acquire(&self, priority: OndoRequestPriority) {
+        self.acquire_lane(OndoRateLane::Read, priority).await;
     }
 }
 
@@ -534,5 +690,213 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(OndoRequestPriority::Cancel));
         assert_eq!(rx.try_recv(), Ok(OndoRequestPriority::High));
         assert_eq!(rx.try_recv(), Ok(OndoRequestPriority::Normal));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_read_lane_429_defers_reads_without_stalling_order_create_or_cancel() {
+        let budget = OndoRateBudget::new();
+        budget.defer_lane(OndoRateLane::Read, Duration::from_secs(2));
+
+        let read_budget = budget.clone();
+        let blocked_read = tokio::spawn(async move {
+            read_budget
+                .acquire_lane(OndoRateLane::Read, OndoRequestPriority::Normal)
+                .await;
+        });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !blocked_read.is_finished(),
+            "read waiter sleeps inside the read lane cooldown"
+        );
+
+        let started = tokio::time::Instant::now();
+        budget
+            .acquire_lane(OndoRateLane::OrderCreate, OndoRequestPriority::Normal)
+            .await;
+        budget
+            .acquire_lane(OndoRateLane::OrderCancel, OndoRequestPriority::Cancel)
+            .await;
+        assert_eq!(
+            tokio::time::Instant::now(),
+            started,
+            "order create and cancel lanes proceed without waiting behind a sleeping read",
+        );
+
+        assert!(!blocked_read.is_finished());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(blocked_read.is_finished());
+        blocked_read.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_order_create_429_defers_creates_without_stalling_order_cancel_or_reads() {
+        let budget = OndoRateBudget::new();
+        budget.defer_lane(OndoRateLane::OrderCreate, Duration::from_secs(2));
+
+        let create_budget = budget.clone();
+        let blocked_create = tokio::spawn(async move {
+            create_budget
+                .acquire_lane(OndoRateLane::OrderCreate, OndoRequestPriority::Normal)
+                .await;
+        });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!blocked_create.is_finished());
+
+        let started = tokio::time::Instant::now();
+        budget
+            .acquire_lane(OndoRateLane::OrderCancel, OndoRequestPriority::Cancel)
+            .await;
+        budget
+            .acquire_lane(OndoRateLane::Read, OndoRequestPriority::Normal)
+            .await;
+        assert_eq!(
+            tokio::time::Instant::now(),
+            started,
+            "cancel and read lanes proceed without waiting on an order-create cooldown",
+        );
+
+        assert!(!blocked_create.is_finished());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(blocked_create.is_finished());
+        blocked_create.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_global_defer_and_explicit_quota_remain_global_across_lanes() {
+        let unpaced = OndoRateBudget::new();
+        unpaced.defer(Duration::from_secs(2));
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for (label, lane, priority) in [
+            ("read", OndoRateLane::Read, OndoRequestPriority::Normal),
+            (
+                "create",
+                OndoRateLane::OrderCreate,
+                OndoRequestPriority::Normal,
+            ),
+            (
+                "cancel",
+                OndoRateLane::OrderCancel,
+                OndoRequestPriority::Cancel,
+            ),
+        ] {
+            let b = unpaced.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                b.acquire_lane(lane, priority).await;
+                tx.send(label).unwrap();
+            });
+        }
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "global defer blocks all three lanes"
+        );
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        let mut completed = Vec::new();
+        while let Ok(label) = rx.try_recv() {
+            completed.push(label);
+        }
+        completed.sort_unstable();
+        assert_eq!(completed, vec!["cancel", "create", "read"]);
+
+        let paced = OndoRateBudget::with_quota(*ONDO_REST_QUOTA);
+        paced
+            .acquire_lane(OndoRateLane::Read, OndoRequestPriority::Normal)
+            .await;
+
+        let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel();
+        for (label, lane, priority) in [
+            (
+                "create",
+                OndoRateLane::OrderCreate,
+                OndoRequestPriority::Normal,
+            ),
+            (
+                "cancel",
+                OndoRateLane::OrderCancel,
+                OndoRequestPriority::Cancel,
+            ),
+        ] {
+            let b = paced.clone();
+            let ptx = ptx.clone();
+            tokio::spawn(async move {
+                b.acquire_lane(lane, priority).await;
+                ptx.send(label).unwrap();
+            });
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+        }
+        assert!(
+            prx.try_recv().is_err(),
+            "explicit quota stays shared across lanes"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(prx.try_recv(), Ok("cancel"));
+        assert!(prx.try_recv().is_err());
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(prx.try_recv(), Ok("create"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_paced_read_lane_cooldown_does_not_block_other_lanes_from_shared_quota() {
+        let quota = Quota::per_second(NonZeroU32::new(1_000).unwrap()).unwrap();
+        let budget = OndoRateBudget::with_quota(quota);
+        budget.defer_lane(OndoRateLane::Read, Duration::from_secs(2));
+
+        let read_budget = budget.clone();
+        let blocked_read = tokio::spawn(async move {
+            read_budget
+                .acquire_lane(OndoRateLane::Read, OndoRequestPriority::High)
+                .await;
+        });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!blocked_read.is_finished());
+
+        let started = tokio::time::Instant::now();
+        budget
+            .acquire_lane(OndoRateLane::OrderCreate, OndoRequestPriority::Normal)
+            .await;
+        budget
+            .acquire_lane(OndoRateLane::OrderCancel, OndoRequestPriority::Cancel)
+            .await;
+        assert!(
+            tokio::time::Instant::now().duration_since(started) < Duration::from_millis(100),
+            "other lanes take quota slots without waiting behind a deferred read lane",
+        );
+
+        assert!(!blocked_read.is_finished());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(blocked_read.is_finished());
+        blocked_read.await.unwrap();
     }
 }

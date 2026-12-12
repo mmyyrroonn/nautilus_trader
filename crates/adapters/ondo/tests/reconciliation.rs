@@ -2501,6 +2501,39 @@ impl MockServer {
         }
     }
 
+    async fn start_routed<F>(handler: F) -> Self
+    where
+        F: Fn(&CapturedRequest) -> Reply + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the routed mock server");
+        let addr = listener.local_addr().expect("read the mock server address");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let handler = Arc::new(handler);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let handler = Arc::clone(&handler);
+                let seen = Arc::clone(&seen);
+
+                tokio::spawn(async move {
+                    serve_routed_connection(stream, handler, seen).await;
+                });
+            }
+        });
+
+        Self {
+            addr,
+            requests,
+            handle,
+        }
+    }
+
     fn url(&self) -> String {
         format!("http://{}", self.addr)
     }
@@ -2573,6 +2606,41 @@ async fn serve_connection(
         Some(Reply::Answer { status, body }) => write_response(&mut stream, status, &body).await,
         None => drop(stream),
     }
+}
+
+async fn serve_routed_connection<F>(
+    mut stream: TcpStream,
+    handler: Arc<F>,
+    seen: Arc<Mutex<Vec<CapturedRequest>>>,
+) where
+    F: Fn(&CapturedRequest) -> Reply + Send + Sync + 'static,
+{
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 1024];
+
+    let request = loop {
+        let read = match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => read,
+        };
+        buffer.extend_from_slice(&chunk[..read]);
+
+        if let Some(request) = parse_request(&buffer) {
+            if is_websocket_upgrade(&buffer) {
+                write_response(&mut stream, 400, r#"{"success":false}"#).await;
+
+                return;
+            }
+
+            seen.lock()
+                .expect("mock server request log")
+                .push(request.clone());
+            break request;
+        }
+    };
+
+    let Reply::Answer { status, body } = handler(&request);
+    write_response(&mut stream, status, &body).await;
 }
 
 /// Whether one request asks for a WebSocket upgrade rather than being one of this harness's REST
@@ -5712,4 +5780,445 @@ fn test_unsolicited_confirmation_cannot_arm_an_unrequested_switch() {
     assert_eq!(switch.state(), DeadMansSwitchState::NotRequired);
     assert!(switch.expires_at().is_none());
     assert!(switch.renew_frame().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_bounded_order_reconciliation_skips_historical_pages_reads_open_orders_and_point_queries_missing_tracked_order()
+ {
+    let historical_orders: Vec<String> = (0..100)
+        .map(|i| {
+            api_order(
+                &format!("hist-ord-{i}"),
+                &format!("hist-cid-{i}"),
+                "canceled",
+                "0.00",
+            )
+        })
+        .collect();
+    let page1_orders = orders_page(&historical_orders, Some("page-2"));
+    let active_cid = "ondo-active-open-1";
+    let active_vid = "venue-active-open-1";
+    let settled_cid = CLIENT_ORDER_ID;
+    let settled_vid = VENUE_ORDER_ID;
+
+    let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let route_phase = Arc::clone(&phase);
+    let page1_clone = page1_orders.clone();
+
+    let mock =
+        MockServer::start_routed(
+            move |req| match (req.method.as_str(), req.target.as_str()) {
+                ("POST", "/v1/perps/orders") => {
+                    if req.body.contains(active_cid) {
+                        Reply::ok(envelope(&api_order(active_vid, active_cid, "open", "0.00")))
+                    } else {
+                        Reply::ok(envelope(&api_order(
+                            settled_vid,
+                            settled_cid,
+                            "open",
+                            "0.00",
+                        )))
+                    }
+                }
+                ("GET", target) if target.contains("cursor=page-2") => Reply::answer(
+                    500,
+                    r#"{"success":false,"error":"historical page 2 must not be fetched"}"#,
+                ),
+                ("GET", "/v1/perps/orders") => {
+                    if route_phase.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                        Reply::ok(orders_page(&[], None))
+                    } else {
+                        Reply::ok(page1_clone.clone())
+                    }
+                }
+                ("GET", "/v1/perps/orders?status=open") => {
+                    let active_open = api_order(active_vid, active_cid, "open", "0.00");
+                    Reply::ok(orders_page(&[active_open], None))
+                }
+                ("GET", target) if target == format!("/v1/perps/orders/{settled_vid}") => {
+                    Reply::ok(envelope(&api_order(
+                        settled_vid,
+                        settled_cid,
+                        "canceled",
+                        "0.00",
+                    )))
+                }
+                ("GET", "/v1/perps/fills") => Reply::ok(fills_page(&[], None)),
+                ("GET", "/v1/perps/positions") => Reply::ok(envelope("[]")),
+                ("GET", "/v1/perps/balance") => Reply::ok(envelope(&balance_json())),
+                ("GET", "/v1/perps/funding_fees") => Reply::ok(page_of_funding(&[])),
+                _ => Reply::answer(
+                    500,
+                    format!(
+                        r#"{{"success":false,"error":"unexpected {} {}"}}"#,
+                        req.method, req.target
+                    ),
+                ),
+            },
+        )
+        .await;
+
+    let harness = recovered_harness(&mock).await;
+
+    let older_order = limit_order(settled_cid, OrderSide::Buy);
+    let active_order = limit_order(active_cid, OrderSide::Buy);
+    seed_order(&harness, &older_order);
+    seed_order(&harness, &active_order);
+    harness
+        .client
+        .submit_order(submit_command(&older_order))
+        .expect("submit older order");
+    harness
+        .client
+        .submit_order(submit_command(&active_order))
+        .expect("submit active order");
+
+    let start = Instant::now();
+    while !harness
+        .client
+        .order_state(&client_order_id(settled_cid))
+        .is_some_and(|s| s.accepted)
+        || !harness
+            .client
+            .order_state(&client_order_id(active_cid))
+            .is_some_and(|s| s.accepted)
+    {
+        assert!(start.elapsed() <= Duration::from_secs(5), "orders accepted");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    phase.store(1, std::sync::atomic::Ordering::SeqCst);
+    let targets_before = mock.targets().len();
+
+    harness
+        .client
+        .reconcile_account(secs(2))
+        .await
+        .expect("pass 1 settles missing tracked order via point lookup");
+    assert_eq!(
+        harness
+            .client
+            .order_state(&client_order_id(settled_cid))
+            .map(|s| {
+                let settled = s.is_settled();
+                (s.status, settled)
+            }),
+        Some((OndoOrderStatus::Canceled, true)),
+    );
+    assert_eq!(
+        harness
+            .client
+            .order_state(&client_order_id(active_cid))
+            .map(|s| s.status),
+        Some(OndoOrderStatus::Open),
+    );
+
+    harness
+        .client
+        .reconcile_account(secs(3))
+        .await
+        .expect("pass 2 stays bounded without re-querying settled order");
+
+    let pass_targets = &mock.targets()[targets_before..];
+    assert!(
+        !pass_targets.iter().any(|t| t.contains("cursor=page-2")),
+        "historical page 2 must never be requested: {pass_targets:?}",
+    );
+    assert_eq!(
+        pass_targets
+            .iter()
+            .filter(|t| t.as_str() == "/v1/perps/orders?status=open")
+            .count(),
+        2,
+        "each paginated pass fetches ?status=open: {pass_targets:?}",
+    );
+    assert_eq!(
+        pass_targets
+            .iter()
+            .filter(|t| t.as_str() == format!("/v1/perps/orders/{settled_vid}"))
+            .count(),
+        1,
+        "point lookup runs only while the missing tracked order is unsettled: {pass_targets:?}",
+    );
+    assert_eq!(
+        pass_targets
+            .iter()
+            .filter(|t| t.as_str() == format!("/v1/perps/orders/{active_vid}"))
+            .count(),
+        0,
+        "order already returned by ?status=open does not trigger a point lookup: {pass_targets:?}",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_bounded_fill_reconciliation_stops_on_initial_page_and_watermark_but_walks_tracked_fill_gap()
+ {
+    let historical_fills: Vec<String> = (0..60)
+        .map(|i| {
+            api_fill(
+                &format!("hist-fill-{i}"),
+                &format!("foreign-ord-{i}"),
+                &format!("foreign-cid-{i}"),
+                "0.1",
+            )
+        })
+        .collect();
+    let initial_fills_page = fills_page(&historical_fills, Some("fills-page-2"));
+    let watermark_fills_page = fills_page(
+        &[
+            api_fill("hist-fill-new", "foreign-ord-new", "foreign-cid-new", "0.1"),
+            api_fill("hist-fill-0", "foreign-ord-0", "foreign-cid-0", "0.1"),
+        ],
+        Some("fills-page-2"),
+    );
+    let gap_page1 = fills_page(
+        &[
+            api_fill("own-fill-1", VENUE_ORDER_ID, CLIENT_ORDER_ID, "0.2"),
+            api_fill("hist-fill-0", "foreign-ord-0", "foreign-cid-0", "0.1"),
+        ],
+        Some("fills-page-2"),
+    );
+    let gap_page2 = fills_page(
+        &[api_fill(
+            "own-fill-2",
+            VENUE_ORDER_ID,
+            CLIENT_ORDER_ID,
+            "0.3",
+        )],
+        None,
+    );
+
+    let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let route_phase = Arc::clone(&phase);
+
+    let mock = MockServer::start_routed(move |req| {
+        let current_phase = route_phase.load(std::sync::atomic::Ordering::SeqCst);
+        match (req.method.as_str(), req.target.as_str()) {
+            ("POST", "/v1/perps/orders") => Reply::ok(envelope(&api_order(
+                VENUE_ORDER_ID,
+                CLIENT_ORDER_ID,
+                "open",
+                "0.00",
+            ))),
+            ("GET", "/v1/perps/orders") => {
+                if current_phase < 2 {
+                    Reply::ok(orders_page(&[], None))
+                } else {
+                    Reply::ok(orders_page(
+                        &[api_order(VENUE_ORDER_ID, CLIENT_ORDER_ID, "open", "0.50")],
+                        None,
+                    ))
+                }
+            }
+            ("GET", "/v1/perps/fills") => match current_phase {
+                0 => Reply::ok(initial_fills_page.clone()),
+                1 => Reply::ok(watermark_fills_page.clone()),
+                _ => Reply::ok(gap_page1.clone()),
+            },
+            ("GET", target) if target.contains("cursor=fills-page-2") => {
+                if current_phase < 2 {
+                    Reply::answer(
+                        500,
+                        r#"{"success":false,"error":"fills page 2 must not be fetched"}"#,
+                    )
+                } else {
+                    Reply::ok(gap_page2.clone())
+                }
+            }
+            ("GET", "/v1/perps/positions") => {
+                if current_phase < 2 {
+                    Reply::ok(envelope("[]"))
+                } else {
+                    Reply::ok(envelope(&format!("[{}]", position_json("long", "0.50"))))
+                }
+            }
+            ("GET", "/v1/perps/balance") => Reply::ok(envelope(&balance_json())),
+            ("GET", "/v1/perps/funding_fees") => Reply::ok(page_of_funding(&[])),
+            _ => Reply::answer(
+                500,
+                format!(
+                    r#"{{"success":false,"error":"unexpected {} {}"}}"#,
+                    req.method, req.target
+                ),
+            ),
+        }
+    })
+    .await;
+
+    let mut harness = build_harness(&mock, sandbox_config());
+    harness.client.start().expect("start");
+    harness.client.connect().await.expect("connect");
+    harness.client.set_metadata(MetadataValidity::Current);
+    harness.client.begin_recovery(secs(1));
+
+    // Pass 1 & 2 (empty tracked orders, 60-item Page 1 + cursor): stops at Page 1 and commits
+    // prior_completed_fill_ids without touching fills-page-2.
+    harness
+        .client
+        .reconcile_account(secs(1))
+        .await
+        .expect("initial empty-orders pass stops at page 1");
+    harness
+        .client
+        .reconcile_account(secs(2))
+        .await
+        .expect("second pass confirms Ready via watermark");
+    assert_eq!(
+        harness.client.reconciliation_state(),
+        ReconciliationState::Ready
+    );
+
+    // Submit an own order (now tracked orders is non-empty, filled == venue_filled == 0).
+    let order = limit_order(CLIENT_ORDER_ID, OrderSide::Buy);
+    seed_order(&harness, &order);
+    harness
+        .client
+        .submit_order(submit_command(&order))
+        .expect("submit order");
+    let start = Instant::now();
+    while !harness
+        .client
+        .order_state(&client_order_id(CLIENT_ORDER_ID))
+        .is_some_and(|s| s.accepted)
+    {
+        assert!(start.elapsed() <= Duration::from_secs(5), "order accepted");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Phase 1: Page 1 has only 2 items (< 50) and tracked orders is non-empty, so stopping before
+    // fills-page-2 proves prior_completed_fill_ids watermark matching.
+    phase.store(1, std::sync::atomic::Ordering::SeqCst);
+    harness
+        .client
+        .reconcile_account(secs(3))
+        .await
+        .expect("pass stops at page 1 via prior_completed_fill_ids watermark");
+    assert!(
+        !mock
+            .targets()
+            .iter()
+            .any(|t| t.contains("cursor=fills-page-2")),
+        "fills page 2 must not be fetched before a tracked fill gap exists: {:?}",
+        mock.targets(),
+    );
+
+    // Phase 2: Tracked order reports venue_filled=0.50 while Page 1 only has 0.20 (+ watermark).
+    // has_tracked_fill_gap must force walking Page 2 even though hist-fill-0 hits the watermark.
+    phase.store(2, std::sync::atomic::Ordering::SeqCst);
+    harness
+        .client
+        .reconcile_account(secs(4))
+        .await
+        .expect("pass walks page 2 to close tracked fill gap");
+    assert_eq!(
+        mock.targets()
+            .iter()
+            .filter(|t| t.contains("cursor=fills-page-2"))
+            .count(),
+        1,
+        "tracked fill gap must walk fills page 2: {:?}",
+        mock.targets(),
+    );
+    assert_eq!(harness.client.applied_fill_count(), 2);
+    assert_eq!(
+        harness
+            .client
+            .order_state(&client_order_id(CLIENT_ORDER_ID))
+            .map(|s| s.filled.to_string()),
+        Some("0.5".to_string()),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_failed_reconciliation_pass_does_not_commit_fill_watermark() {
+    let historical_fills: Vec<String> = (0..60)
+        .map(|i| {
+            api_fill(
+                &format!("hist-fill-{i}"),
+                &format!("foreign-ord-{i}"),
+                &format!("foreign-cid-{i}"),
+                "0.1",
+            )
+        })
+        .collect();
+    let pass1_fills = fills_page(&historical_fills, Some("fills-page-2"));
+    let pass2_page1 = fills_page(
+        &[api_fill(
+            "hist-fill-0",
+            "foreign-ord-0",
+            "foreign-cid-0",
+            "0.1",
+        )],
+        Some("cursor-repeat"),
+    );
+    let pass2_page2 = fills_page(
+        &[api_fill(
+            "hist-fill-1",
+            "foreign-ord-1",
+            "foreign-cid-1",
+            "0.1",
+        )],
+        Some("cursor-repeat"),
+    );
+
+    let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let route_phase = Arc::clone(&phase);
+
+    let mock = MockServer::start_routed(move |req| {
+        let current_phase = route_phase.load(std::sync::atomic::Ordering::SeqCst);
+        match (req.method.as_str(), req.target.as_str()) {
+            ("GET", "/v1/perps/orders") => Reply::ok(orders_page(&[], None)),
+            ("GET", "/v1/perps/fills") => {
+                if current_phase == 0 {
+                    Reply::ok(pass1_fills.clone())
+                } else {
+                    Reply::ok(pass2_page1.clone())
+                }
+            }
+            ("GET", target) if target.contains("cursor=cursor-repeat") => {
+                Reply::ok(pass2_page2.clone())
+            }
+            ("GET", "/v1/perps/positions") => {
+                if current_phase == 0 {
+                    Reply::answer(500, r#"{"success":false,"error":"positions failed"}"#)
+                } else {
+                    Reply::ok(envelope("[]"))
+                }
+            }
+            ("GET", "/v1/perps/balance") => Reply::ok(envelope(&balance_json())),
+            ("GET", "/v1/perps/funding_fees") => Reply::ok(page_of_funding(&[])),
+            _ => Reply::answer(
+                500,
+                format!(
+                    r#"{{"success":false,"error":"unexpected {} {}"}}"#,
+                    req.method, req.target
+                ),
+            ),
+        }
+    })
+    .await;
+
+    let mut harness = build_harness(&mock, sandbox_config());
+    harness.client.start().expect("start");
+    harness.client.connect().await.expect("connect");
+    harness.client.begin_recovery(secs(1));
+
+    // Pass 1 fails on positions AFTER read_fills succeeded: watermark must NOT be committed.
+    assert!(harness.client.reconcile_account(secs(1)).await.is_err());
+
+    // Pass 2 sees hist-fill-0 (< 50 items) with a repeating cursor: because Pass 1 failed,
+    // hist-fill-0 must NOT match prior_completed_fill_ids, so Pass 2 walks Page 2 and detects
+    // the repeated cursor instead of stopping early.
+    phase.store(1, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        harness.client.reconcile_account(secs(2)).await.is_err(),
+        "uncommitted watermark from failed pass must not hide a broken fill cursor",
+    );
+    assert!(
+        mock.targets()
+            .iter()
+            .any(|t| t.contains("cursor=cursor-repeat")),
+        "pass 2 must attempt page 2 after failed pass 1: {:?}",
+        mock.targets(),
+    );
 }

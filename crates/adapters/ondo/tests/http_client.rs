@@ -2101,3 +2101,163 @@ async fn test_a_credential_from_another_environment_is_refused_for_the_scope() {
         "the refusal happens before a socket is opened",
     );
 }
+
+#[tokio::test]
+async fn test_get_429_defers_reads_without_delaying_post_or_delete_on_shared_budget() {
+    let server = MockServer::start(vec![
+        Reply::with_header(429, "Retry-After", "1", "slow down"),
+        Reply::ok(ORDERS_BODY),
+        Reply::ok(CANCELLED_ORDER_BODY),
+        Reply::ok(ORDERS_BODY),
+    ])
+    .await;
+    let budget = OndoRateBudget::new();
+    let guard = Arc::new(TestGuard::admitting());
+    let client = OndoHttpClient::builder()
+        .base_url(server.url())
+        .budget(budget)
+        .retry_config(retry_policy(0, 1, 2, Some(5_000)))
+        .credential(Arc::new(fake_credential()))
+        .new_risk_guard(guard as Arc<dyn OndoNewRiskGuard>)
+        .build()
+        .expect("the authenticated mock client builds");
+
+    assert!(matches!(
+        client.get_orders(&OndoPrivateReadQuery::new()).await,
+        Err(OndoHttpError::RateLimited { .. }),
+    ));
+    assert_eq!(server.captured().len(), 1);
+
+    let read_client = client.clone();
+    let deferred_read = tokio::spawn(async move {
+        read_client
+            .get_orders(&OndoPrivateReadQuery::new())
+            .await
+            .expect("the deferred read completes after cooldown");
+    });
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        server.captured().len(),
+        1,
+        "the second GET stays deferred while its lane cools down",
+    );
+
+    client
+        .post_signed_raw(
+            &OndoRequestTarget::new(ORDERS_PATH),
+            ORDER_REQUEST_BODY.as_bytes().to_vec(),
+            OndoRequestPriority::Normal,
+            NewRiskPermit::new(1),
+        )
+        .await
+        .expect("POST proceeds without waiting for GET cooldown");
+    client
+        .cancel_order("order-1", OndoRequestPriority::High)
+        .await
+        .expect("DELETE proceeds without waiting for GET cooldown");
+
+    deferred_read.await.expect("deferred read task joins");
+
+    let captured = server.captured();
+    assert_eq!(captured.len(), 4);
+    assert_eq!(captured[0].method, "GET");
+    assert_eq!(captured[1].method, "POST");
+    assert_eq!(captured[2].method, "DELETE");
+    assert_eq!(captured[3].method, "GET");
+
+    let post_gap = captured[1].at.duration_since(captured[0].at);
+    let delete_gap = captured[2].at.duration_since(captured[0].at);
+    let second_get_gap = captured[3].at.duration_since(captured[0].at);
+    assert!(
+        post_gap < Duration::from_millis(500),
+        "POST should not wait for a GET 429 cooldown, waited {post_gap:?}",
+    );
+    assert!(
+        delete_gap < Duration::from_millis(500),
+        "DELETE should not wait for a GET 429 cooldown, waited {delete_gap:?}",
+    );
+    assert!(
+        second_get_gap >= Duration::from_millis(900),
+        "second GET should still obey the Read lane cooldown, waited {second_get_gap:?}",
+    );
+}
+
+#[tokio::test]
+async fn test_post_429_defers_posts_without_delaying_delete_on_shared_budget() {
+    let server = MockServer::start(vec![
+        Reply::with_header(429, "Retry-After", "1", "slow down"),
+        Reply::ok(CANCELLED_ORDER_BODY),
+        Reply::ok(ORDERS_BODY),
+    ])
+    .await;
+    let budget = OndoRateBudget::new();
+    let guard = Arc::new(TestGuard::admitting());
+    let client = OndoHttpClient::builder()
+        .base_url(server.url())
+        .budget(budget)
+        .retry_config(retry_policy(0, 1, 2, Some(5_000)))
+        .credential(Arc::new(fake_credential()))
+        .new_risk_guard(guard as Arc<dyn OndoNewRiskGuard>)
+        .build()
+        .expect("the authenticated mock client builds");
+
+    assert!(matches!(
+        client
+            .post_signed_raw(
+                &OndoRequestTarget::new(ORDERS_PATH),
+                ORDER_REQUEST_BODY.as_bytes().to_vec(),
+                OndoRequestPriority::Normal,
+                NewRiskPermit::new(1),
+            )
+            .await,
+        Err(OndoNewRiskSendError::Http(
+            OndoHttpError::RateLimited { .. }
+        )),
+    ));
+    assert_eq!(server.captured().len(), 1);
+
+    let post_client = client.clone();
+    let deferred_post = tokio::spawn(async move {
+        post_client
+            .post_signed_raw(
+                &OndoRequestTarget::new(ORDERS_PATH),
+                ORDER_REQUEST_BODY.as_bytes().to_vec(),
+                OndoRequestPriority::Normal,
+                NewRiskPermit::new(2),
+            )
+            .await
+            .expect("the deferred POST completes after cooldown");
+    });
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        server.captured().len(),
+        1,
+        "the second POST stays deferred while OrderCreate cools down",
+    );
+
+    client
+        .cancel_order("order-1", OndoRequestPriority::High)
+        .await
+        .expect("DELETE proceeds without waiting for POST cooldown");
+
+    deferred_post.await.expect("deferred POST task joins");
+
+    let captured = server.captured();
+    assert_eq!(captured.len(), 3);
+    assert_eq!(captured[0].method, "POST");
+    assert_eq!(captured[1].method, "DELETE");
+    assert_eq!(captured[2].method, "POST");
+
+    let delete_gap = captured[1].at.duration_since(captured[0].at);
+    let second_post_gap = captured[2].at.duration_since(captured[0].at);
+    assert!(
+        delete_gap < Duration::from_millis(500),
+        "DELETE should not wait for a POST 429 cooldown, waited {delete_gap:?}",
+    );
+    assert!(
+        second_post_gap >= Duration::from_millis(900),
+        "second POST should still obey the OrderCreate lane cooldown, waited {second_post_gap:?}",
+    );
+}

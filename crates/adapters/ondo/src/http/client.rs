@@ -139,7 +139,7 @@ use crate::{
         query::{
             CONTRACTS_PATH, FILLS_PATH, MARKETS_PATH, ORDERS_PATH, OndoRequestTarget, STATUS_PATH,
         },
-        rate_limit::{OndoRateBudget, OndoRequestPriority},
+        rate_limit::{OndoRateBudget, OndoRateLane, OndoRequestPriority},
     },
     recording::RAW_MD_HEADER_WHITELIST,
     signing::{
@@ -653,8 +653,11 @@ impl OndoHttpClient {
         body: Vec<u8>,
     ) -> OndoHttpResult<Vec<u8>> {
         let url = self.url(target);
+        let lane = rate_lane(&Method::POST, target);
 
-        self.budget.acquire(OndoRequestPriority::Normal).await;
+        self.budget
+            .acquire_lane(lane, OndoRequestPriority::Normal)
+            .await;
 
         let response = self
             .client
@@ -662,7 +665,7 @@ impl OndoHttpClient {
             .await
             .map_err(transport_error)?;
 
-        self.observe_rate_limit(&response);
+        self.observe_rate_limit(lane, "POST", target, &response);
         check_response(response).map(|response| response.body)
     }
 
@@ -843,6 +846,7 @@ impl OndoHttpClient {
     ) -> OndoHttpResult<OndoPrivateResponse> {
         let auth = self.auth(target)?;
         let url = self.url(target);
+        let lane = rate_lane(&Method::GET, target);
 
         self.retry_manager
             .invocation(
@@ -851,7 +855,7 @@ impl OndoHttpClient {
                     let url = url.clone();
 
                     async move {
-                        self.budget.acquire(priority).await;
+                        self.budget.acquire_lane(lane, priority).await;
 
                         // Sign, then send the same bytes: `url` is `base_url + target.as_str()`.
                         let headers = signed_request_headers(auth, "GET", target, &[])?;
@@ -861,7 +865,7 @@ impl OndoHttpClient {
                             .await
                             .map_err(transport_error)?;
 
-                        self.observe_rate_limit(&response);
+                        self.observe_rate_limit(lane, "GET", target, &response);
                         auth.observe(&response.headers);
 
                         check_private_response(&response, auth)
@@ -906,8 +910,9 @@ impl OndoHttpClient {
 
         let auth = self.auth(target)?;
         let url = self.url(target);
+        let lane = rate_lane(&Method::POST, target);
 
-        self.budget.acquire(priority).await;
+        self.budget.acquire_lane(lane, priority).await;
 
         if permit.is_owned_reduction() {
             let reduction = serde_json::from_slice::<serde_json::Value>(&body)
@@ -949,7 +954,7 @@ impl OndoHttpClient {
             .await
             .map_err(transport_error)?;
 
-        self.observe_rate_limit(&response);
+        self.observe_rate_limit(lane, "POST", target, &response);
         auth.observe(&response.headers);
 
         check_private_response(&response, auth).map_err(OndoNewRiskSendError::from)
@@ -1009,8 +1014,11 @@ impl OndoHttpClient {
 
         let auth = self.auth(target)?;
         let url = self.url(target);
+        let lane = rate_lane(&Method::DELETE, target);
 
-        self.budget.acquire(OndoRequestPriority::Cancel).await;
+        self.budget
+            .acquire_lane(lane, OndoRequestPriority::Cancel)
+            .await;
 
         let headers = signed_request_headers(auth, "DELETE", target, &[])?;
         if let Some(guard) = &self.production_guard {
@@ -1024,7 +1032,7 @@ impl OndoHttpClient {
             .await
             .map_err(transport_error)?;
 
-        self.observe_rate_limit(&response);
+        self.observe_rate_limit(lane, "DELETE", target, &response);
         auth.observe(&response.headers);
 
         check_private_response_with(&response, auth, decode)
@@ -1268,18 +1276,35 @@ impl OndoHttpClient {
             .map(|response| response.body)
     }
 
-    /// Shares venue throttling across public reads and authenticated writes.
-    fn observe_rate_limit(&self, response: &HttpResponse) {
+    /// Defers the request's rate lane after an HTTP 429 response and logs a redacted warning.
+    fn observe_rate_limit(
+        &self,
+        lane: OndoRateLane,
+        method: &str,
+        target: &OndoRequestTarget,
+        response: &HttpResponse,
+    ) {
         if response.status.as_u16() == 429 {
-            self.budget.defer(Duration::from_secs(
-                retry_after_secs(&response.headers).unwrap_or(1),
-            ));
+            let wait = Duration::from_secs(retry_after_secs(&response.headers).unwrap_or(1));
+            self.budget.defer_lane(lane, wait);
+            let raw_path = target_path(target);
+            let path = self.auth.as_ref().map_or_else(
+                || raw_path.to_string(),
+                |auth| auth.credential.redact(raw_path),
+            );
+            log::warn!(
+                "Ondo HTTP 429 rate-limited: method={method}, lane={}, path={path}, status=429, \
+                 defer_ms={}",
+                lane.as_str(),
+                wait.as_millis(),
+            );
         }
     }
 
     /// Sends a `GET` through the retry policy and returns the successful response itself.
     async fn get_response(&self, target: &OndoRequestTarget) -> OndoHttpResult<OndoRawResponse> {
         let url = self.url(target);
+        let lane = rate_lane(&Method::GET, target);
 
         self.retry_manager
             .invocation(
@@ -1288,7 +1313,9 @@ impl OndoHttpClient {
                     let url = url.clone();
 
                     async move {
-                        self.budget.acquire(OndoRequestPriority::Normal).await;
+                        self.budget
+                            .acquire_lane(lane, OndoRequestPriority::Normal)
+                            .await;
 
                         let response = self
                             .client
@@ -1296,7 +1323,7 @@ impl OndoHttpClient {
                             .await
                             .map_err(transport_error)?;
 
-                        self.observe_rate_limit(&response);
+                        self.observe_rate_limit(lane, "GET", target, &response);
                         check_response(response)
                     }
                 },
@@ -1306,6 +1333,28 @@ impl OndoHttpClient {
             .retry_delay(&retry_delay)
             .execute()
             .await
+    }
+}
+
+/// Strips any `?query` suffix from a request target before lane classification or logging.
+fn target_path(target: &OndoRequestTarget) -> &str {
+    target
+        .as_str()
+        .split_once('?')
+        .map_or(target.as_str(), |(path, _query)| path)
+}
+
+/// Maps an HTTP method and target path onto the venue's isolated reactive rate-limit lane.
+fn rate_lane(method: &Method, target: &OndoRequestTarget) -> OndoRateLane {
+    let path = target_path(target);
+    let is_orders_path = path == ORDERS_PATH || path.starts_with("/v1/perps/orders/");
+
+    if *method == Method::POST && is_orders_path {
+        OndoRateLane::OrderCreate
+    } else if *method == Method::DELETE && is_orders_path {
+        OndoRateLane::OrderCancel
+    } else {
+        OndoRateLane::Read
     }
 }
 
@@ -1834,5 +1883,70 @@ mod tests {
         let network = transport_error(HttpClientError::Error("connection reset".to_string()));
         assert!(matches!(network, OndoHttpError::Network(_)));
         assert!(should_retry_ondo_http_error(&network));
+    }
+
+    #[rstest]
+    fn test_rate_lane_maps_order_writes_and_cancels_separately_from_reads() {
+        assert_eq!(
+            rate_lane(&Method::POST, &OndoRequestTarget::new(ORDERS_PATH)),
+            OndoRateLane::OrderCreate,
+        );
+        assert_eq!(
+            rate_lane(
+                &Method::POST,
+                &OndoRequestTarget::new("/v1/perps/orders/batch")
+            ),
+            OndoRateLane::OrderCreate,
+        );
+        assert_eq!(
+            rate_lane(
+                &Method::DELETE,
+                &OndoRequestTarget::new("/v1/perps/orders/order-1"),
+            ),
+            OndoRateLane::OrderCancel,
+        );
+        assert_eq!(
+            rate_lane(
+                &Method::DELETE,
+                &OndoRequestTarget::new("/v1/perps/orders?market=ETH-USD.P"),
+            ),
+            OndoRateLane::OrderCancel,
+        );
+        assert_eq!(
+            rate_lane(
+                &Method::GET,
+                &OndoRequestTarget::new("/v1/perps/orders?status=open&cursor=opaque"),
+            ),
+            OndoRateLane::Read,
+        );
+        assert_eq!(
+            rate_lane(
+                &Method::GET,
+                &OndoRequestTarget::new("/v1/perps/orders/order-1"),
+            ),
+            OndoRateLane::Read,
+        );
+        assert_eq!(
+            rate_lane(&Method::GET, &OndoRequestTarget::new(FILLS_PATH)),
+            OndoRateLane::Read,
+        );
+        assert_eq!(
+            rate_lane(&Method::GET, &OndoRequestTarget::new(MARKETS_PATH)),
+            OndoRateLane::Read,
+        );
+    }
+
+    #[rstest]
+    fn test_target_path_strips_query_parameters() {
+        assert_eq!(
+            target_path(&OndoRequestTarget::new(
+                "/v1/perps/orders?cursor=opaque&status=open"
+            )),
+            "/v1/perps/orders",
+        );
+        assert_eq!(
+            target_path(&OndoRequestTarget::new("/v1/perps/orders/order-1")),
+            "/v1/perps/orders/order-1",
+        );
     }
 }
