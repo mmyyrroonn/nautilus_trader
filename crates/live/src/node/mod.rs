@@ -1549,7 +1549,7 @@ impl LiveNode {
             .config
             .data_engine
             .coalesce_book_deltas
-            .then(DataEventCoalescer::new);
+            .then(|| DataEventCoalescer::with_cache(self.kernel.cache()));
         let mut dispatches_since_yield = 0_usize;
         let mut skip_time = false;
         let mut skip_data = false;
@@ -1872,7 +1872,17 @@ impl LiveNode {
                         log::debug!("Residual data command: {cmd:?}");
                         residual_events += 1;
                     }
-                    AsyncRunner::handle_data_command(cmd);
+                    if let Some(coalescer) = data_coalescer.as_mut() {
+                        cmd.dispatch(|cmd| {
+                            coalescer.observe_data_command(&cmd);
+                            msgbus::send_data_command(
+                                MessagingSwitchboard::data_engine_execute(),
+                                cmd,
+                            );
+                        });
+                    } else {
+                        AsyncRunner::handle_data_command(cmd);
+                    }
                     record_runner_dispatch(
                         metrics,
                         SystemChannel::DataCommands,

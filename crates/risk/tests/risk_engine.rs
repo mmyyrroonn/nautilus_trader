@@ -4063,6 +4063,16 @@ fn test_submit_reduce_only_order_above_max_quantity_denied(
     }),
 )]
 #[case::below_min_reduce_only(true, "0.050", Some("0.001"), None, None)]
+#[case::zero_qty_reduce_only(
+    true,
+    "0.050",
+    Some("0.000"),
+    None,
+    Some(OrderDeniedReason::QuantityBelowMinimum {
+        effective_quantity: Quantity::from("0.000"),
+        min_quantity: Quantity::from("0.010"),
+    }),
+)]
 #[case::price_only_cached_below_min_reduce_only(true, "0.005", None, Some("20001.00"), None)]
 #[case::above_max_reduce_only(
     true,

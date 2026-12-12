@@ -1832,8 +1832,8 @@ impl RiskEngine {
             });
         }
 
-        // Reduce-only residuals can be smaller than entry minima; keep precision and maxima
-        if !is_reduce_only
+        // Positive reduce-only residuals can be smaller than entry minima; keep precision and maxima
+        if !(is_reduce_only && quantity_val.is_positive())
             && let Some(min_quantity) = instrument.min_quantity()
             && quantity_val < min_quantity
         {
@@ -2522,7 +2522,7 @@ impl AccountRisk<'_> {
                     effective_quantity,
                     max_quantity,
                 })
-            } else if !order.is_reduce_only()
+            } else if !(order.is_reduce_only() && effective_quantity.is_positive())
                 && let Some(min_quantity) = self.instrument.min_quantity()
                 && effective_quantity < min_quantity
             {

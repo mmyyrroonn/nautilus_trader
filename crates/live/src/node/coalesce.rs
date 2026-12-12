@@ -13,14 +13,22 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::collections::{BTreeMap, VecDeque, hash_map::Entry};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, VecDeque, hash_map::Entry},
+    rc::Rc,
+};
 
 use ahash::AHashMap;
-use nautilus_common::{live::dispatch::DispatchMessage, messages::DataEvent};
+use nautilus_common::{
+    cache::Cache,
+    live::dispatch::DispatchMessage,
+    messages::{DataEvent, SubscribeCommand, UnsubscribeCommand, data::DataCommand},
+};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     data::{Data, OrderBookDelta, OrderBookDeltas},
-    enums::{BookAction, OrderSide, RecordFlag},
+    enums::{BookAction, BookType, OrderSide, RecordFlag},
     identifiers::InstrumentId,
     instruments::Instrument,
     types::Price,
@@ -62,6 +70,7 @@ fn barrier_instrument_id(event: &DataEvent) -> Option<InstrumentId> {
         DataEvent::Data(Data::Instrument(instrument)) => Some(instrument.id()),
         DataEvent::Data(Data::InstrumentStatus(status)) => Some(status.instrument_id),
         DataEvent::Data(Data::InstrumentClose(close)) => Some(close.instrument_id),
+        DataEvent::Data(Data::Quote(quote)) => Some(quote.instrument_id),
         DataEvent::Data(Data::BookDelta(delta)) => Some(delta.instrument_id),
         DataEvent::Data(Data::BookDepth(depth)) => Some(depth.instrument_id),
         DataEvent::Data(Data::BookDeltas(deltas)) => Some(deltas.instrument_id),
@@ -228,13 +237,72 @@ pub(crate) struct DataEventCoalescer {
     queue: VecDeque<QueueSlot>,
     books: AHashMap<InstrumentId, ActiveBookSlot>,
     sealed_books: AHashMap<(InstrumentId, u64), DataEvent>,
+    cache: Option<Rc<RefCell<Cache>>>,
+    non_l2_book_subs: AHashMap<InstrumentId, usize>,
     next_generation: u64,
 }
 
 impl DataEventCoalescer {
     #[must_use]
-    pub(crate) fn new() -> Self {
-        Self::default()
+    pub(crate) fn with_cache(cache: Rc<RefCell<Cache>>) -> Self {
+        Self {
+            cache: Some(cache),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn observe_data_command(&mut self, command: &DataCommand) {
+        match command {
+            DataCommand::Subscribe(SubscribeCommand::BookDeltas(sub))
+                if sub.book_type != BookType::L2_MBP =>
+            {
+                for &instrument_id in &sub.instrument_ids {
+                    self.seal_instrument(instrument_id);
+                    *self.non_l2_book_subs.entry(instrument_id).or_default() += 1;
+                }
+            }
+            DataCommand::Subscribe(SubscribeCommand::BookSnapshots(sub))
+                if sub.book_type != BookType::L2_MBP =>
+            {
+                for &instrument_id in &sub.instrument_ids {
+                    self.seal_instrument(instrument_id);
+                    *self.non_l2_book_subs.entry(instrument_id).or_default() += 1;
+                }
+            }
+            DataCommand::Unsubscribe(UnsubscribeCommand::BookDeltas(unsub)) => {
+                for &instrument_id in &unsub.instrument_ids {
+                    self.decrement_non_l2_sub(instrument_id);
+                }
+            }
+            DataCommand::Unsubscribe(UnsubscribeCommand::BookSnapshots(unsub)) => {
+                for &instrument_id in &unsub.instrument_ids {
+                    self.decrement_non_l2_sub(instrument_id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn decrement_non_l2_sub(&mut self, instrument_id: InstrumentId) {
+        if let Entry::Occupied(mut entry) = self.non_l2_book_subs.entry(instrument_id) {
+            if *entry.get() <= 1 {
+                entry.remove();
+            } else {
+                *entry.get_mut() -= 1;
+            }
+        }
+    }
+
+    fn is_non_l2_instrument(&self, instrument_id: InstrumentId) -> bool {
+        if self.non_l2_book_subs.contains_key(&instrument_id) {
+            return true;
+        }
+        self.cache.as_ref().is_some_and(|cache| {
+            cache
+                .borrow()
+                .order_book(&instrument_id)
+                .is_some_and(|book| book.book_type != BookType::L2_MBP)
+        })
     }
 
     #[must_use]
@@ -286,6 +354,15 @@ impl DataEventCoalescer {
 
     fn push_deltas(&mut self, deltas: OrderBookDeltas) {
         let instrument_id = deltas.instrument_id;
+        if self.is_non_l2_instrument(instrument_id) {
+            self.seal_instrument(instrument_id);
+            self.queue
+                .push_back(QueueSlot::Event(Box::new(DispatchMessage::from(
+                    DataEvent::Data(Data::BookDeltas(Box::new(deltas))),
+                ))));
+            return;
+        }
+
         let is_last = RecordFlag::F_LAST.matches(deltas.flags);
         let last_clear_idx = deltas
             .deltas
@@ -299,7 +376,7 @@ impl DataEventCoalescer {
                 && !RecordFlag::F_TOB.matches(clear.flags)
                 && tail.iter().all(is_coalesceable_level)
             {
-                let slot = BookSlot::from_snapshot(
+                let mut slot = BookSlot::from_snapshot(
                     tail,
                     deltas.sequence,
                     deltas.ts_event,
@@ -307,6 +384,9 @@ impl DataEventCoalescer {
                     instrument_id,
                 );
                 if let Some(active) = self.books.get_mut(&instrument_id) {
+                    slot.sequence = slot.sequence.max(active.slot.sequence);
+                    slot.ts_event = slot.ts_event.max(active.slot.ts_event);
+                    slot.ts_init = slot.ts_init.max(active.slot.ts_init);
                     active.slot = slot;
                 } else {
                     self.insert_active_book(instrument_id, slot);
@@ -506,7 +586,7 @@ mod tests {
         let mut expected = OrderBook::new(id, BookType::L2_MBP);
         apply_all(&mut expected, &raw);
 
-        let mut coalescer = DataEventCoalescer::new();
+        let mut coalescer = DataEventCoalescer::default();
         for ev in raw {
             coalescer.push(delta_event(ev));
         }
@@ -575,7 +655,7 @@ mod tests {
 
         let mut actual = OrderBook::new(id, BookType::L2_MBP);
         apply_all(&mut actual, &[seed]);
-        let mut coalescer = DataEventCoalescer::new();
+        let mut coalescer = DataEventCoalescer::default();
         for ev in updates {
             coalescer.push(delta_event(ev));
         }
@@ -619,7 +699,7 @@ mod tests {
         let mut expected = OrderBook::new(id, BookType::L2_MBP);
         apply_all(&mut expected, &events);
 
-        let mut coalescer = DataEventCoalescer::new();
+        let mut coalescer = DataEventCoalescer::default();
         for ev in events {
             coalescer.push(delta_event(ev));
         }
@@ -656,7 +736,7 @@ mod tests {
         )));
         let quote = DispatchMessage::from(DataEvent::Data(Data::Quote(QuoteTick::default())));
 
-        let mut coalescer = DataEventCoalescer::new();
+        let mut coalescer = DataEventCoalescer::default();
         coalescer.push(delta_event(snap(
             id,
             1,
@@ -708,7 +788,7 @@ mod tests {
     #[rstest]
     fn test_coalesced_deltas_keep_monotonic_metadata() {
         let id = inst_a();
-        let mut inc_coalescer = DataEventCoalescer::new();
+        let mut inc_coalescer = DataEventCoalescer::default();
         inc_coalescer.push(delta_event(inc(
             id,
             11,
@@ -742,7 +822,7 @@ mod tests {
             );
         }
 
-        let mut snap_coalescer = DataEventCoalescer::new();
+        let mut snap_coalescer = DataEventCoalescer::default();
         snap_coalescer.push(delta_event(snap(
             id,
             1,
@@ -807,7 +887,7 @@ mod tests {
             )],
         );
 
-        let mut coalescer = DataEventCoalescer::new();
+        let mut coalescer = DataEventCoalescer::default();
         coalescer.push(delta_event(l3_batch));
         coalescer.push(delta_event(tob_batch));
 
@@ -825,7 +905,7 @@ mod tests {
     #[rstest]
     fn test_rooted_dispatch_message_seals_book_and_preserves_root() {
         let id = inst_a();
-        let mut coalescer = DataEventCoalescer::new();
+        let mut coalescer = DataEventCoalescer::default();
 
         coalescer.push(delta_event(snap(
             id,
@@ -881,7 +961,7 @@ mod tests {
     async fn test_recv_data_event_coalesces_queued_snapshots() {
         let id = inst_a();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut coalescer = DataEventCoalescer::new();
+        let mut coalescer = DataEventCoalescer::default();
 
         tx.send(delta_event(snap(
             id,
@@ -909,5 +989,306 @@ mod tests {
             unwrap_event(received),
             DataEvent::Data(Data::BookDeltas(d)) if d.sequence == 2
         ));
+    }
+
+    fn l1_mbp_deltas(
+        id: InstrumentId,
+        seq: u64,
+        ts: u64,
+        bid_px: &str,
+        bid_sz: &str,
+        ask_px: &str,
+        ask_sz: &str,
+    ) -> OrderBookDeltas {
+        OrderBookDeltas::new(
+            id,
+            vec![
+                OrderBookDelta::new(
+                    id,
+                    BookAction::Update,
+                    BookOrder::new(
+                        OrderSide::Buy,
+                        Price::from(bid_px),
+                        Quantity::from(bid_sz),
+                        0,
+                    ),
+                    RecordFlag::F_MBP as u8,
+                    seq,
+                    ts.into(),
+                    ts.into(),
+                ),
+                OrderBookDelta::new(
+                    id,
+                    BookAction::Update,
+                    BookOrder::new(
+                        OrderSide::Sell,
+                        Price::from(ask_px),
+                        Quantity::from(ask_sz),
+                        0,
+                    ),
+                    (RecordFlag::F_MBP as u8) | (RecordFlag::F_LAST as u8),
+                    seq,
+                    ts.into(),
+                    ts.into(),
+                ),
+            ],
+        )
+    }
+
+    #[rstest]
+    fn test_non_l2_subscription_and_cache_book_bypass_coalescing() {
+        use nautilus_common::messages::data::SubscribeBookDeltas;
+        use nautilus_core::UUID4;
+        use nautilus_model::identifiers::Venue;
+
+        let id_sub_l1 = InstrumentId::from("BTCUSDT.BINANCE");
+        let id_cached_l1 = InstrumentId::from("ETHUSDT.BINANCE");
+        let id_unmanaged_l2 = inst_a();
+
+        let mut cache = Cache::default();
+        cache
+            .add_order_book(OrderBook::new(id_cached_l1, BookType::L1_MBP))
+            .unwrap();
+        let mut coalescer = DataEventCoalescer::with_cache(Rc::new(RefCell::new(cache)));
+
+        coalescer.observe_data_command(&DataCommand::Subscribe(SubscribeCommand::BookDeltas(
+            SubscribeBookDeltas::new(
+                id_sub_l1,
+                BookType::L1_MBP,
+                None,
+                Some(Venue::from("BINANCE")),
+                UUID4::new(),
+                0.into(),
+                None,
+                false,
+                None,
+                None,
+            ),
+        )));
+        coalescer.observe_data_command(&DataCommand::Subscribe(SubscribeCommand::BookDeltas(
+            SubscribeBookDeltas::new(
+                id_unmanaged_l2,
+                BookType::L2_MBP,
+                None,
+                Some(Venue::from("HYPERLIQUID")),
+                UUID4::new(),
+                0.into(),
+                None,
+                false,
+                None,
+                None,
+            ),
+        )));
+
+        let l1_updates = vec![
+            l1_mbp_deltas(id_sub_l1, 1, 100, "100.0", "1.0", "101.0", "1.0"),
+            l1_mbp_deltas(id_sub_l1, 2, 200, "101.0", "2.0", "102.0", "2.0"),
+        ];
+        for ev in &l1_updates {
+            coalescer.push(delta_event(ev.clone()));
+        }
+        assert_eq!(coalescer.pending_len(), 2);
+
+        let mut actual_l1 = OrderBook::new(id_sub_l1, BookType::L1_MBP);
+        while let Some(msg) = coalescer.pop_next() {
+            let DataEvent::Data(Data::BookDeltas(d)) = unwrap_event(msg) else {
+                panic!("expected book deltas");
+            };
+            actual_l1.apply_deltas(&d).unwrap();
+        }
+        let mut expected_l1 = OrderBook::new(id_sub_l1, BookType::L1_MBP);
+        apply_all(&mut expected_l1, &l1_updates);
+        assert_eq!(actual_l1.best_bid_price(), expected_l1.best_bid_price());
+        assert_eq!(actual_l1.best_ask_price(), expected_l1.best_ask_price());
+        assert_eq!(actual_l1.best_bid_price(), Some(Price::from("101.0")));
+        assert_eq!(actual_l1.best_ask_price(), Some(Price::from("102.0")));
+
+        // Cached L1_MBP book bypasses coalescing even without observing a subscribe command
+        coalescer.push(delta_event(l1_mbp_deltas(
+            id_cached_l1,
+            1,
+            100,
+            "10.0",
+            "1.0",
+            "11.0",
+            "1.0",
+        )));
+        coalescer.push(delta_event(l1_mbp_deltas(
+            id_cached_l1,
+            2,
+            200,
+            "11.0",
+            "2.0",
+            "12.0",
+            "2.0",
+        )));
+        assert_eq!(coalescer.pending_len(), 2);
+        while coalescer.pop_next().is_some() {}
+
+        // Unmanaged L2_MBP (not in cache) still coalesces
+        coalescer.push(delta_event(snap(
+            id_unmanaged_l2,
+            1,
+            100,
+            &[("99.0", "1.0")],
+            &[("100.0", "1.0")],
+        )));
+        coalescer.push(delta_event(snap(
+            id_unmanaged_l2,
+            2,
+            200,
+            &[("99.5", "2.0")],
+            &[("100.5", "2.0")],
+        )));
+        assert_eq!(coalescer.pending_len(), 1);
+    }
+
+    #[rstest]
+    fn test_same_instrument_quote_seals_book_while_cross_instrument_does_not() {
+        let id_a = inst_a();
+        let id_b = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        let quote_a = QuoteTick::new(
+            id_a,
+            Price::from("99.2"),
+            Price::from("100.2"),
+            Quantity::from("1.0"),
+            Quantity::from("1.0"),
+            150.into(),
+            150.into(),
+        );
+        let quote_b = QuoteTick::new(
+            id_b,
+            Price::from("10.0"),
+            Price::from("11.0"),
+            Quantity::from("1.0"),
+            Quantity::from("1.0"),
+            150.into(),
+            150.into(),
+        );
+
+        let mut same = DataEventCoalescer::default();
+        same.push(delta_event(snap(
+            id_a,
+            1,
+            100,
+            &[("99.0", "1.0")],
+            &[("100.0", "1.0")],
+        )));
+        same.push(DispatchMessage::from(DataEvent::Data(Data::Quote(quote_a))));
+        same.push(delta_event(snap(
+            id_a,
+            2,
+            200,
+            &[("99.5", "2.0")],
+            &[("100.5", "2.0")],
+        )));
+
+        assert_eq!(same.pending_len(), 3);
+        assert!(matches!(
+            unwrap_event(same.pop_next().unwrap()),
+            DataEvent::Data(Data::BookDeltas(d)) if d.sequence == 1
+        ));
+        assert!(matches!(
+            unwrap_event(same.pop_next().unwrap()),
+            DataEvent::Data(Data::Quote(q)) if q.instrument_id == id_a
+        ));
+        assert!(matches!(
+            unwrap_event(same.pop_next().unwrap()),
+            DataEvent::Data(Data::BookDeltas(d)) if d.sequence == 2
+        ));
+
+        let mut cross = DataEventCoalescer::default();
+        cross.push(delta_event(snap(
+            id_a,
+            1,
+            100,
+            &[("99.0", "1.0")],
+            &[("100.0", "1.0")],
+        )));
+        cross.push(DispatchMessage::from(DataEvent::Data(Data::Quote(quote_b))));
+        cross.push(delta_event(snap(
+            id_a,
+            2,
+            200,
+            &[("99.5", "2.0")],
+            &[("100.5", "2.0")],
+        )));
+
+        assert_eq!(cross.pending_len(), 2);
+        assert!(matches!(
+            unwrap_event(cross.pop_next().unwrap()),
+            DataEvent::Data(Data::BookDeltas(d)) if d.sequence == 2
+        ));
+        assert!(matches!(
+            unwrap_event(cross.pop_next().unwrap()),
+            DataEvent::Data(Data::Quote(q)) if q.instrument_id == id_b
+        ));
+    }
+
+    #[rstest]
+    fn test_snapshot_replacement_preserves_high_water_metadata() {
+        let id = inst_a();
+        let prior = OrderBookDeltas::new(
+            id,
+            vec![OrderBookDelta::new(
+                id,
+                BookAction::Add,
+                BookOrder::new(
+                    OrderSide::Buy,
+                    Price::from("99.0"),
+                    Quantity::from("1.0"),
+                    0,
+                ),
+                RecordFlag::F_LAST as u8,
+                50,
+                UnixNanos::from(1000),
+                UnixNanos::from(1500),
+            )],
+        );
+        let replacement = OrderBookDeltas::new(
+            id,
+            vec![
+                OrderBookDelta::clear(id, 20, UnixNanos::from(2000), UnixNanos::from(1200)),
+                OrderBookDelta::new(
+                    id,
+                    BookAction::Add,
+                    BookOrder::new(
+                        OrderSide::Buy,
+                        Price::from("98.0"),
+                        Quantity::from("5.0"),
+                        0,
+                    ),
+                    (RecordFlag::F_SNAPSHOT as u8) | (RecordFlag::F_LAST as u8),
+                    20,
+                    UnixNanos::from(2000),
+                    UnixNanos::from(1200),
+                ),
+            ],
+        );
+
+        let mut expected = OrderBook::new(id, BookType::L2_MBP);
+        apply_all(&mut expected, &[prior.clone(), replacement.clone()]);
+
+        let mut coalescer = DataEventCoalescer::default();
+        coalescer.push(delta_event(prior));
+        coalescer.push(delta_event(replacement));
+        assert_eq!(coalescer.pending_len(), 1);
+
+        let merged = match unwrap_event(coalescer.pop_next().unwrap()) {
+            DataEvent::Data(Data::BookDeltas(d)) => *d,
+            other => panic!("unexpected event: {other:?}"),
+        };
+        for delta in &merged.deltas {
+            assert_eq!(delta.sequence, 50);
+            assert_eq!(delta.ts_event, UnixNanos::from(2000));
+            assert_eq!(delta.ts_init, UnixNanos::from(1500));
+        }
+
+        let mut actual = OrderBook::new(id, BookType::L2_MBP);
+        apply_all(&mut actual, &[merged]);
+        assert_eq!(actual.bids_as_map(None), expected.bids_as_map(None));
+        assert_eq!(actual.asks_as_map(None), expected.asks_as_map(None));
+        assert_eq!(actual.sequence, expected.sequence);
+        assert_eq!(actual.ts_last, expected.ts_last);
     }
 }
