@@ -127,7 +127,7 @@ use std::{
     time::Duration,
 };
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use async_trait::async_trait;
 use nautilus_common::{
     clients::ExecutionClient,
@@ -205,6 +205,9 @@ use crate::{
 /// The walk itself refuses a repeated cursor; this only bounds an endpoint that keeps handing out
 /// fresh ones ([`CursorWalk`]).
 const REPORT_MAX_PAGES: usize = 100;
+
+/// Minimum fill-page length before an orderless initial pass stops at Page 1 of historical fills.
+const INITIAL_EMPTY_ORDERS_FILL_PAGE_BOUND: usize = 50;
 
 /// How long one client-owned shutdown may take, from the first pre-registration to the point the
 /// transport is closed.
@@ -1596,6 +1599,16 @@ impl ObservedOrders {
             }
         }
     }
+
+    fn contains_venue_id(&self, venue_order_id: &str) -> bool {
+        self.index.contains_key(venue_order_id)
+    }
+
+    fn is_terminal(&self, venue_order_id: &str) -> bool {
+        self.index
+            .get(venue_order_id)
+            .is_some_and(|at| self.entries[*at].status().is_terminal())
+    }
 }
 
 /// Whether a recovery pass owns the account right now (plan §6.4).
@@ -2063,6 +2076,7 @@ impl OndoExecutionClient {
             account_state_published: Arc::new(AtomicU64::new(0)),
             account_identity: Arc::new(RwLock::new(OndoAccountIdentity::Unknown)),
             private_reports_acked: Arc::new(AtomicBool::new(false)),
+            prior_completed_fill_ids: Arc::new(RwLock::new(AHashSet::new())),
             production: production.clone(),
             production_quotes: Arc::new(RwLock::new(BTreeMap::new())),
         };
@@ -3212,6 +3226,9 @@ pub struct OndoAccountRuntime {
     /// Whether the active private WebSocket session has acknowledged both report channels
     /// (`ordersPerps` and `fillsPerps`).
     private_reports_acked: Arc<AtomicBool>,
+    /// Fill ids observed on the most recent cleanly committed reconciliation pass, used as an
+    /// incremental pagination watermark for subsequent passes.
+    prior_completed_fill_ids: Arc<RwLock<AHashSet<String>>>,
     production: Option<Arc<crate::production::ProductionAuthority>>,
     production_quotes: Arc<RwLock<BTreeMap<InstrumentId, QuoteTick>>>,
 }
@@ -3227,6 +3244,7 @@ pub struct OndoReconciliationPass<'a> {
     account: &'a OndoAccountRuntime,
     _claim: PassGuard<'a>,
     reading: Option<AccountReading>,
+    completed_fill_ids: AHashSet<String>,
     generation: u64,
     activity: Option<u64>,
     now: UnixNanos,
@@ -3277,6 +3295,10 @@ impl OndoReconciliationPass<'_> {
             machine.conclude_pass(&reading, self.now);
             machine.last_judgment().cloned().unwrap_or_default()
         };
+        if !judgment.is_uncertain() && !self.completed_fill_ids.is_empty() {
+            *account.prior_completed_fill_ids.write() =
+                std::mem::take(&mut self.completed_fill_ids);
+        }
         account.publish_account_state(self.now);
         account.persist_journal(self.now);
         if let Some(guard) = &account.production {
@@ -4429,10 +4451,11 @@ impl OndoAccountRuntime {
             self.read_account(now).await
         };
         match reading {
-            Ok((reading, generation)) => Ok(OndoReconciliationPass {
+            Ok((reading, generation, completed_fill_ids)) => Ok(OndoReconciliationPass {
                 account: self,
                 _claim: claim,
                 reading: Some(reading),
+                completed_fill_ids,
                 generation,
                 activity,
                 now,
@@ -4555,13 +4578,16 @@ impl OndoAccountRuntime {
     /// published and checkpointed - so a report arriving after it is buffered rather than applied
     /// beside this pass's conclusion. After the drain nothing in this function can fail, so a pass
     /// that took reports out of the buffer is a pass that applied them.
-    async fn read_account(&self, now: UnixNanos) -> anyhow::Result<(AccountReading, u64)> {
+    async fn read_account(
+        &self,
+        now: UnixNanos,
+    ) -> anyhow::Result<(AccountReading, u64, AHashSet<String>)> {
         let mut reading = AccountReading::default();
         let mut observed = ObservedOrders::default();
 
         reading.read_at = now;
         self.read_orders(&mut observed).await?;
-        self.read_fills(&mut reading).await?;
+        let completed_fill_ids = self.read_fills(&mut reading).await?;
         reading.positions = self.read_positions().await?;
         reading.balance = Some(self.read_balance().await?);
 
@@ -4591,35 +4617,118 @@ impl OndoAccountRuntime {
             .collect();
         reading.applied_net = self.reporter.state.read().applied_net();
 
-        Ok((reading, generation))
+        Ok((reading, generation, completed_fill_ids))
     }
 
-    /// Walks the venue's order list, applying every payload it carries.
+    /// Reads the venue's orders, bounding historical terminal pages while preserving active and
+    /// locally tracked unsettled order coverage.
     async fn read_orders(&self, observed: &mut ObservedOrders) -> anyhow::Result<()> {
+        let response = self
+            .http_client
+            .get_orders(&OndoPrivateReadQuery::new())
+            .await
+            .map_err(|error| anyhow::anyhow!("the order list could not be read: {error}"))?;
+
+        for item in response.items()? {
+            let payload = OndoApiOrder::from_text(item.get())?;
+
+            observed.observe(&payload);
+            self.apply_order(&payload);
+        }
+
+        if response.cursor().is_none() {
+            return Ok(());
+        }
+
         let mut walk = CursorWalk::new(REPORT_MAX_PAGES);
-        let mut query = OndoPrivateReadQuery::new();
+        let mut query = OndoPrivateReadQuery::new().with_status(OndoOrderHistoryStatus::Open);
 
         loop {
-            let response =
-                self.http_client.get_orders(&query).await.map_err(|error| {
-                    anyhow::anyhow!("the order list could not be read: {error}")
-                })?;
+            let open_response = self.http_client.get_orders(&query).await.map_err(|error| {
+                anyhow::anyhow!("the open order list could not be read: {error}")
+            })?;
 
-            for item in response.items()? {
+            for item in open_response.items()? {
                 let payload = OndoApiOrder::from_text(item.get())?;
+
+                if observed.is_terminal(payload.order_id()) && !payload.status().is_terminal() {
+                    continue;
+                }
 
                 observed.observe(&payload);
                 self.apply_order(&payload);
             }
 
-            let Some(cursor) = walk.advance(response.cursor())? else {
+            let Some(cursor) = walk.advance(open_response.cursor())? else {
                 break;
             };
 
             query = query.with_cursor(cursor);
         }
 
+        let mut missing_orders: Vec<(ClientOrderId, String)> = {
+            let state = self.reporter.state.read();
+            state
+                .orders
+                .values()
+                .filter(|order| !order.is_settled())
+                .filter_map(|order| {
+                    let venue_id = order.venue_order_id?;
+                    (!observed.contains_venue_id(venue_id.as_str()))
+                        .then(|| (order.client_order_id, venue_id.to_string()))
+                })
+                .collect()
+        };
+        if !missing_orders.is_empty() {
+            let machine = self.reconciliation.read();
+            missing_orders.retain(|(client_order_id, _)| {
+                machine.uncertain_outcome(client_order_id).is_none()
+            });
+        }
+        missing_orders.sort_by(|(_, left), (_, right)| left.cmp(right));
+
+        for (client_order_id, venue_id) in missing_orders {
+            match self
+                .http_client
+                .get_order(&venue_id, OndoRequestPriority::High)
+                .await
+            {
+                Ok(payload) => {
+                    observed.observe(&payload);
+                    self.apply_order(&payload);
+                }
+                Err(OndoHttpError::RequestRejected { status: 404, .. }) => {
+                    log::warn!(
+                        "Ondo acknowledged unsettled order {client_order_id} ({venue_id}) \
+                         returned 404 during bounded reconciliation"
+                    );
+                    self.note_lost_reports(
+                        1,
+                        format!(
+                            "acknowledged unsettled order {client_order_id} ({venue_id}) returned \
+                             404 during reconciliation"
+                        ),
+                    );
+                }
+                Err(error) => {
+                    anyhow::bail!("tracked order {venue_id} could not be read: {error}");
+                }
+            }
+        }
+
         Ok(())
+    }
+
+    /// Returns whether any tracked order still has venue-reported filled quantity not yet
+    /// accounted for by applied fills.
+    fn has_tracked_fill_gap(&self) -> bool {
+        let state = self.reporter.state.read();
+        state.orders.values().any(|order| {
+            !order.unappliable_fill
+                && order.venue_filled.is_some_and(|venue_filled| {
+                    order.filled.as_decimal() < venue_filled.as_decimal()
+                })
+        })
     }
 
     /// Walks the venue's fill history, applying every fill it carries.
@@ -4628,10 +4737,12 @@ impl OndoAccountRuntime {
     /// instrument, an unreadable `size`/`price`/`fee` - is a fact about the account this pass saw and
     /// could not apply, so it is recorded as a loss rather than skipped past: the pass that follows
     /// may not judge an account it did not read whole (plan §6.4).
-    async fn read_fills(&self, reading: &mut AccountReading) -> anyhow::Result<()> {
+    async fn read_fills(&self, reading: &mut AccountReading) -> anyhow::Result<AHashSet<String>> {
         let mut walk = CursorWalk::new(REPORT_MAX_PAGES);
         let mut query = OndoPrivateReadQuery::new();
         let mut unreadable = Vec::new();
+        let mut observed_fill_ids = AHashSet::new();
+        let mut hit_prior_watermark = false;
 
         loop {
             let response =
@@ -4639,7 +4750,19 @@ impl OndoAccountRuntime {
                     anyhow::anyhow!("the fill history could not be read: {error}")
                 })?;
 
-            for fill in response.fills()? {
+            let fills = response.fills()?;
+            let page_item_count = fills.len();
+
+            if !hit_prior_watermark {
+                let prior = self.prior_completed_fill_ids.read();
+                if fills.iter().any(|fill| prior.contains(fill.id())) {
+                    hit_prior_watermark = true;
+                }
+            }
+
+            for fill in fills {
+                observed_fill_ids.insert(fill.id().to_string());
+
                 match self.apply_fill(&fill) {
                     Ok(OndoFillApplication::Applied) => reading.fills.push(fill.id().to_string()),
                     Ok(_) => {}
@@ -4653,6 +4776,15 @@ impl OndoAccountRuntime {
                 }
             }
 
+            if response.cursor().is_some()
+                && !self.has_tracked_fill_gap()
+                && (hit_prior_watermark
+                    || (self.reporter.state.read().orders.is_empty()
+                        && page_item_count >= INITIAL_EMPTY_ORDERS_FILL_PAGE_BOUND))
+            {
+                break;
+            }
+
             let Some(cursor) = walk.advance(response.cursor())? else {
                 break;
             };
@@ -4660,6 +4792,7 @@ impl OndoAccountRuntime {
             query = query.with_cursor(cursor);
         }
 
+        let clean = unreadable.is_empty() && !self.has_tracked_fill_gap();
         for (fill_id, reason) in unreadable {
             self.note_lost_reports(
                 1,
@@ -4667,7 +4800,11 @@ impl OndoAccountRuntime {
             );
         }
 
-        Ok(())
+        if clean {
+            Ok(observed_fill_ids)
+        } else {
+            Ok(AHashSet::new())
+        }
     }
 
     /// Replays the private reports one drain took, in the order they arrived (plan §6.4).
