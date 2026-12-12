@@ -2255,8 +2255,13 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let ready_bracket_parents = self.restore_staged_brackets();
 
         let setup = async {
-            self.start_scheduled_cancel().await?;
-            self.start_ws_stream().await
+            if self.config.ws_select_candidates > 1 {
+                self.start_ws_stream().await?;
+                self.start_scheduled_cancel().await
+            } else {
+                self.start_scheduled_cancel().await?;
+                self.start_ws_stream().await
+            }
         }
         .await;
 

@@ -2747,6 +2747,48 @@ async fn test_scheduled_cancel_startup_request_timeout() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_scheduled_cancel_multi_ws_select_starts_ws_first_and_tears_down_on_failure() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (system_tx, _system_rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_system_event_sender(system_tx);
+    let registry = SocketReconnectRegistry::default();
+    state.reject_next_order.store(true, Ordering::Relaxed);
+
+    let mut config = create_test_exec_config(addr);
+    config.scheduled_cancel_timeout_secs = Some(15);
+    config.ws_select_candidates = 3;
+    config.ws_select_probe_ms = 200;
+    let (mut client, _rx, cache) =
+        registry.scope(|| create_test_execution_client_from_config(config));
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+
+    let error = client.connect().await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "failed to arm Hyperliquid scheduled cancellation"
+    );
+    assert!(!client.is_connected());
+    // Multi-WS selection must complete before arming scheduled cancellation.
+    assert!(state.ws_connections.load(Ordering::Relaxed) >= 3);
+    assert_eq!(*state.exchange_request_count.lock().await, 1);
+    assert!(
+        registry
+            .handle(
+                *HYPERLIQUID_CLIENT_ID,
+                Ustr::from("hyperliquid-user-streams"),
+            )
+            .is_none()
+    );
+
+    // Retry succeeds cleanly once scheduled cancellation is accepted.
+    client.connect().await.unwrap();
+    assert!(client.is_connected());
+    assert_eq!(state.scheduled_cancel_requests.lock().await.len(), 2);
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_scheduled_cancel_stays_armed_after_websocket_disconnect() {
     let state = TestServerState::default();
     let addr = start_mock_server(state.clone()).await;

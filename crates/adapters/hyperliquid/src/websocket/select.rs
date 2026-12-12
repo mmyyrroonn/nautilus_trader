@@ -46,7 +46,8 @@ use ustr::Ustr;
 use super::rate_limits::WebSocketRateLimits;
 
 const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
-const WINNER_DRAIN_BUDGET: Duration = Duration::from_millis(150);
+const PROBE_SEND_TIMEOUT: Duration = Duration::from_millis(250);
+const WINNER_DRAIN_BUDGET: Duration = Duration::from_millis(500);
 const WINNER_DRAIN_IDLE: Duration = Duration::from_millis(35);
 const PROBE_POST_ID_BASE: u64 = 900_000_000;
 const PROBE_COINS: [&str; 2] = ["BTC", "ETH"];
@@ -199,8 +200,10 @@ pub(super) struct CandidateStats {
     pub(super) ping_rtts_us: Vec<u64>,
 }
 
+#[expect(clippy::too_many_arguments)]
 pub(super) async fn connect_and_select_ws(
     cfg: &WebSocketConfig,
+    url_origin: &str,
     rate_limits: &Arc<WebSocketRateLimits>,
     socket_endpoint: Option<&SocketEndpointPublisher>,
     message_handler: MessageHandler,
@@ -299,8 +302,7 @@ pub(super) async fn connect_and_select_ws(
 
     if connected.is_empty() {
         anyhow::bail!(
-            "All {target_count} Hyperliquid WebSocket candidate connections failed for {}",
-            cfg.url
+            "All {target_count} Hyperliquid WebSocket candidate connections failed for {url_origin}"
         );
     }
 
@@ -308,6 +310,15 @@ pub(super) async fn connect_and_select_ws(
 
     if connected.len() == 1 {
         let only = connected.pop().expect("single connected candidate");
+        if !only.client.is_active() {
+            only.route_state.store(ROUTE_DROPPED, Ordering::Release);
+            only.client.disconnect().await;
+            drop(only.promoter);
+            anyhow::bail!(
+                "Only Hyperliquid WebSocket candidate #{} became inactive before promotion for {url_origin}",
+                only.index,
+            );
+        }
         let _ = only.active_handler.set(message_handler);
         only.route_state.store(ROUTE_ACTIVE, Ordering::Release);
         log::info!(
@@ -320,21 +331,33 @@ pub(super) async fn connect_and_select_ws(
 
     let message_key = rate_limits.message_key();
     let message_keys = std::slice::from_ref(&message_key);
+    let n_connected = connected.len();
+    let mut subscribed_bbo_coins: Vec<HashSet<&'static str>> = vec![HashSet::new(); n_connected];
 
     if mode == WsSelectMode::MarketData {
-        for cand in &connected {
+        let sub_results = join_all(connected.iter().enumerate().map(|(slot, cand)| async move {
+            let mut coins = HashSet::new();
             for coin in PROBE_COINS {
+                if !cand.client.is_active() {
+                    break;
+                }
                 let sub = json!({
                     "method": "subscribe",
                     "subscription": { "type": "bbo", "coin": coin }
                 })
                 .to_string();
-                let _ = cand.client.send_text(sub, Some(message_keys)).await;
+                if send_probe_text(&cand.client, sub, message_keys, PROBE_SEND_TIMEOUT).await {
+                    coins.insert(coin);
+                }
             }
+            (slot, coins)
+        }))
+        .await;
+        for (slot, coins) in sub_results {
+            subscribed_bbo_coins[slot] = coins;
         }
     }
 
-    let n_connected = connected.len();
     let rounds: usize = if probe_duration >= Duration::from_millis(400) {
         4
     } else {
@@ -366,40 +389,58 @@ pub(super) async fn connect_and_select_ws(
     loop {
         let now = Instant::now();
         if rounds_sent < rounds && now >= next_round_at && (rounds_sent == 0 || now < probe_end) {
-            for (slot, cand) in connected.iter().enumerate() {
-                if !cand.client.is_active() {
-                    continue;
-                }
-                let post_id = PROBE_POST_ID_BASE + (slot as u64) * 1000 + rounds_sent as u64;
-                let ping_msg = r#"{"method":"ping"}"#.to_string();
-                let post_msg = json!({
-                    "method": "post",
-                    "id": post_id,
-                    "request": {
-                        "type": "info",
-                        "payload": { "type": "l2Book", "coin": "BTC" }
+            let send_timeout = if rounds_sent == 0 {
+                PROBE_SEND_TIMEOUT
+            } else {
+                probe_end
+                    .saturating_duration_since(now)
+                    .min(PROBE_SEND_TIMEOUT)
+            };
+            let round_idx = rounds_sent as u64;
+            let round_results =
+                join_all(connected.iter().enumerate().map(|(slot, cand)| async move {
+                    if !cand.client.is_active() || send_timeout.is_zero() {
+                        return (slot, None, None);
                     }
-                })
-                .to_string();
-
-                let ping_sent = Instant::now();
-                if cand
-                    .client
-                    .send_text(ping_msg, Some(message_keys))
+                    let ping_sent = Instant::now();
+                    if !send_probe_text(
+                        &cand.client,
+                        r#"{"method":"ping"}"#.to_string(),
+                        message_keys,
+                        send_timeout,
+                    )
                     .await
-                    .is_ok()
-                {
-                    pending_pings[slot].push_back(ping_sent);
+                    {
+                        return (slot, None, None);
+                    }
+
+                    let post_id = PROBE_POST_ID_BASE + (slot as u64) * 1000 + round_idx;
+                    let post_msg = json!({
+                        "method": "post",
+                        "id": post_id,
+                        "request": {
+                            "type": "info",
+                            "payload": { "type": "l2Book", "coin": "BTC" }
+                        }
+                    })
+                    .to_string();
+                    let post_sent = Instant::now();
+                    let post_ok =
+                        send_probe_text(&cand.client, post_msg, message_keys, send_timeout).await;
+                    (
+                        slot,
+                        Some(ping_sent),
+                        post_ok.then_some((post_id, post_sent)),
+                    )
+                }))
+                .await;
+
+            for (slot, ping_sent, post_sent) in round_results {
+                if let Some(t) = ping_sent {
+                    pending_pings[slot].push_back(t);
                 }
-
-                let post_sent = Instant::now();
-                if cand
-                    .client
-                    .send_text(post_msg, Some(message_keys))
-                    .await
-                    .is_ok()
-                {
-                    pending_posts[slot].insert(post_id, post_sent);
+                if let Some((post_id, t)) = post_sent {
+                    pending_posts[slot].insert(post_id, t);
                 }
             }
             rounds_sent += 1;
@@ -444,7 +485,15 @@ pub(super) async fn connect_and_select_ws(
     }
     populate_bbo_vs_best(&bbo_arrivals, &mut stats);
 
-    let winner_slot = pick_winner_slot(mode, &stats);
+    let Some(winner_slot) = pick_winner_slot(mode, &stats) else {
+        for cand in &connected {
+            cand.route_state.store(ROUTE_DROPPED, Ordering::Release);
+        }
+        disconnect_candidates(connected, selection_guard, extra_permits).await;
+        anyhow::bail!(
+            "All {n_connected} Hyperliquid WebSocket candidates became inactive during selection for {url_origin}"
+        );
+    };
 
     log_selection_summary(
         mode,
@@ -468,43 +517,66 @@ pub(super) async fn connect_and_select_ws(
     let winner = winner.expect("winner slot must exist");
 
     if mode == WsSelectMode::MarketData {
-        for coin in PROBE_COINS {
+        let mut pending_unsubs = subscribed_bbo_coins[winner_slot].clone();
+        for &coin in &subscribed_bbo_coins[winner_slot] {
             let unsub = json!({
                 "method": "unsubscribe",
                 "subscription": { "type": "bbo", "coin": coin }
             })
             .to_string();
-            let _ = winner.client.send_text(unsub, Some(message_keys)).await;
+            if !send_probe_text(&winner.client, unsub, message_keys, PROBE_SEND_TIMEOUT).await {
+                log::warn!(
+                    "HL WS selection: failed to send probe BBO unsubscribe for {coin} on winner #{}; aborting promotion",
+                    winner.index,
+                );
+                winner.route_state.store(ROUTE_DROPPED, Ordering::Release);
+                losers.push(winner);
+                disconnect_candidates(losers, selection_guard, extra_permits).await;
+                anyhow::bail!(
+                    "Failed to unsubscribe probe BBO stream for {coin} on Hyperliquid candidate for {url_origin}"
+                );
+            }
         }
         drain_winner_probes(
             &mut probe_rx,
             winner.index,
-            mode,
+            &mut pending_unsubs,
             &mut pending_pings[winner_slot],
             &mut pending_posts[winner_slot],
         )
         .await;
+        if !pending_unsubs.is_empty() {
+            log::warn!(
+                "HL WS selection: probe BBO unsubscribe acks timed out on winner #{} for {pending_unsubs:?}",
+                winner.index,
+            );
+        }
     } else if !pending_pings[winner_slot].is_empty() || !pending_posts[winner_slot].is_empty() {
+        let mut pending_unsubs = HashSet::new();
         drain_winner_probes(
             &mut probe_rx,
             winner.index,
-            mode,
+            &mut pending_unsubs,
             &mut pending_pings[winner_slot],
             &mut pending_posts[winner_slot],
         )
         .await;
     }
 
+    if !winner.client.is_active() {
+        winner.route_state.store(ROUTE_DROPPED, Ordering::Release);
+        let winner_index = winner.index;
+        losers.push(winner);
+        disconnect_candidates(losers, selection_guard, extra_permits).await;
+        anyhow::bail!(
+            "Selected Hyperliquid WebSocket candidate #{winner_index} became inactive before promotion for {url_origin}"
+        );
+    }
+
     // Disconnect losing sockets in the background while keeping `selection_guard` and temporary
     // route slot permits held until their TCP/WS teardown completes.
     tokio::spawn(async move {
-        let _selection_guard = selection_guard;
-        let _extra_permits = extra_permits;
-        join_all(losers.into_iter().map(|loser| async move {
-            loser.client.disconnect().await;
-            drop(loser.promoter);
-        }))
-        .await;
+        disconnect_candidates(losers, selection_guard, extra_permits).await;
     });
 
     let _ = winner.active_handler.set(message_handler);
@@ -514,10 +586,36 @@ pub(super) async fn connect_and_select_ws(
     Ok((winner.client, winner.promoter))
 }
 
+async fn send_probe_text(
+    client: &WebSocketClient,
+    payload: String,
+    message_keys: &[Ustr],
+    timeout: Duration,
+) -> bool {
+    matches!(
+        tokio::time::timeout(timeout, client.send_text(payload, Some(message_keys))).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn disconnect_candidates(
+    candidates: Vec<ConnectedCandidate>,
+    selection_guard: tokio::sync::OwnedMutexGuard<()>,
+    extra_permits: Vec<tokio::sync::OwnedSemaphorePermit>,
+) {
+    join_all(candidates.into_iter().map(|cand| async move {
+        cand.client.disconnect().await;
+        drop(cand.promoter);
+    }))
+    .await;
+    drop(extra_permits);
+    drop(selection_guard);
+}
+
 async fn drain_winner_probes(
     probe_rx: &mut mpsc::UnboundedReceiver<(usize, Vec<u8>, Instant)>,
     winner_index: usize,
-    mode: WsSelectMode,
+    pending_unsubs: &mut HashSet<&'static str>,
     pending_pings: &mut VecDeque<Instant>,
     pending_posts: &mut HashMap<u64, Instant>,
 ) {
@@ -526,7 +624,13 @@ async fn drain_winner_probes(
 
     loop {
         let now = tokio::time::Instant::now();
-        let next_deadline = drain_deadline.min(idle_deadline);
+        // Do not exit early on idle while waiting for explicit probe BBO unsubscribe acks;
+        // an in-flight BBO frame can otherwise arrive after idle expiry and leak into live data.
+        let next_deadline = if pending_unsubs.is_empty() {
+            drain_deadline.min(idle_deadline)
+        } else {
+            drain_deadline
+        };
         if now >= next_deadline {
             break;
         }
@@ -537,11 +641,10 @@ async fn drain_winner_probes(
                 }
                 idle_deadline =
                     (tokio::time::Instant::now() + WINNER_DRAIN_IDLE).min(drain_deadline);
-                if mode == WsSelectMode::ExecutionPost {
-                    mark_probe_reply_drained(&bytes, pending_pings, pending_posts);
-                    if pending_pings.is_empty() && pending_posts.is_empty() {
-                        break;
-                    }
+                mark_probe_reply_drained(&bytes, pending_unsubs, pending_pings, pending_posts);
+                if pending_unsubs.is_empty() && pending_pings.is_empty() && pending_posts.is_empty()
+                {
+                    break;
                 }
             }
             Ok(None) | Err(_) => break,
@@ -551,6 +654,7 @@ async fn drain_winner_probes(
 
 fn mark_probe_reply_drained(
     bytes: &[u8],
+    pending_unsubs: &mut HashSet<&'static str>,
     pings: &mut VecDeque<Instant>,
     posts: &mut HashMap<u64, Instant>,
 ) {
@@ -561,6 +665,11 @@ fn mark_probe_reply_drained(
         return;
     };
     match channel {
+        "subscriptionResponse" => {
+            if let Some(coin) = parse_unsubscribed_bbo_coin(&val) {
+                pending_unsubs.remove(coin);
+            }
+        }
         "pong" => {
             pings.pop_front();
         }
@@ -575,6 +684,18 @@ fn mark_probe_reply_drained(
         }
         _ => {}
     }
+}
+
+pub(super) fn parse_unsubscribed_bbo_coin(val: &Value) -> Option<&str> {
+    let data = val.get("data")?;
+    if data.get("method").and_then(Value::as_str) != Some("unsubscribe") {
+        return None;
+    }
+    let sub = data.get("subscription")?;
+    if sub.get("type").and_then(Value::as_str) != Some("bbo") {
+        return None;
+    }
+    sub.get("coin").and_then(Value::as_str)
 }
 
 fn handle_probe_frame(
@@ -606,8 +727,15 @@ fn handle_probe_frame(
                 .and_then(Value::as_u64)
                 && let Some(sent_at) = posts.remove(&id)
             {
-                stat.post_rtts_us
-                    .push(recv_at.saturating_duration_since(sent_at).as_micros() as u64);
+                let resp_type = val
+                    .get("data")
+                    .and_then(|d| d.get("response"))
+                    .and_then(|r| r.get("type"))
+                    .and_then(Value::as_str);
+                if resp_type != Some("error") {
+                    stat.post_rtts_us
+                        .push(recv_at.saturating_duration_since(sent_at).as_micros() as u64);
+                }
             }
         }
         "bbo" => {
@@ -700,17 +828,16 @@ pub(super) fn median_i64(values: &[i64]) -> Option<i64> {
     Some(sorted[sorted.len() / 2])
 }
 
-pub(super) fn pick_winner_slot(mode: WsSelectMode, stats: &[CandidateStats]) -> usize {
-    let any_active = stats.iter().any(|s| s.active);
+pub(super) fn pick_winner_slot(mode: WsSelectMode, stats: &[CandidateStats]) -> Option<usize> {
     let max_bbo_common = stats
         .iter()
-        .filter(|s| !any_active || s.active)
+        .filter(|s| s.active)
         .map(|s| s.bbo_vs_best_us.len())
         .max()
         .unwrap_or(0);
     let max_posts = stats
         .iter()
-        .filter(|s| !any_active || s.active)
+        .filter(|s| s.active)
         .map(|s| s.post_rtts_us.len())
         .max()
         .unwrap_or(0);
@@ -718,7 +845,7 @@ pub(super) fn pick_winner_slot(mode: WsSelectMode, stats: &[CandidateStats]) -> 
     stats
         .iter()
         .enumerate()
-        .filter(|(_, s)| !any_active || s.active)
+        .filter(|(_, s)| s.active)
         .min_by_key(|&(slot, s)| match mode {
             WsSelectMode::MarketData => {
                 let bbo_sufficient =
@@ -746,7 +873,7 @@ pub(super) fn pick_winner_slot(mode: WsSelectMode, stats: &[CandidateStats]) -> 
                 )
             }
         })
-        .map_or(0, |(slot, _)| slot)
+        .map(|(slot, _)| slot)
 }
 
 fn fmt_opt_ms(us: Option<u64>) -> String {
@@ -824,7 +951,109 @@ mod tests {
             },
         ];
 
-        assert_eq!(pick_winner_slot(WsSelectMode::ExecutionPost, &stats), 1);
+        assert_eq!(
+            pick_winner_slot(WsSelectMode::ExecutionPost, &stats),
+            Some(1)
+        );
+    }
+
+    #[rstest]
+    fn pick_winner_returns_none_when_no_candidate_is_active() {
+        let stats = vec![
+            CandidateStats {
+                active: false,
+                post_rtts_us: vec![1_000],
+                ..CandidateStats::default()
+            },
+            CandidateStats {
+                active: false,
+                bbo_vs_best_us: vec![0],
+                ..CandidateStats::default()
+            },
+        ];
+
+        assert_eq!(pick_winner_slot(WsSelectMode::ExecutionPost, &stats), None);
+        assert_eq!(pick_winner_slot(WsSelectMode::MarketData, &stats), None);
+    }
+
+    #[rstest]
+    fn handle_probe_frame_ignores_post_error_rtt_but_consumes_pending_id() {
+        let sent_at = Instant::now();
+        let recv_at = sent_at + Duration::from_millis(5);
+        let mut pings = VecDeque::new();
+        let mut posts = HashMap::from([(900_000_000_u64, sent_at), (900_000_001_u64, sent_at)]);
+        let mut bbo_arrivals = HashMap::new();
+        let mut stat = CandidateStats::default();
+
+        let err_frame = json!({
+            "channel": "post",
+            "data": {
+                "id": 900_000_000_u64,
+                "response": { "type": "error", "payload": "rate limited" }
+            }
+        })
+        .to_string();
+        handle_probe_frame(
+            0,
+            err_frame.as_bytes(),
+            recv_at,
+            &mut pings,
+            &mut posts,
+            &mut bbo_arrivals,
+            &mut stat,
+        );
+        assert!(!posts.contains_key(&900_000_000));
+        assert!(stat.post_rtts_us.is_empty());
+
+        let ok_frame = json!({
+            "channel": "post",
+            "data": {
+                "id": 900_000_001_u64,
+                "response": { "type": "info", "payload": {"status": "ok"} }
+            }
+        })
+        .to_string();
+        handle_probe_frame(
+            0,
+            ok_frame.as_bytes(),
+            recv_at,
+            &mut pings,
+            &mut posts,
+            &mut bbo_arrivals,
+            &mut stat,
+        );
+        assert!(!posts.contains_key(&900_000_001));
+        assert_eq!(stat.post_rtts_us.len(), 1);
+    }
+
+    #[rstest]
+    fn parse_unsubscribed_bbo_coin_matches_bbo_unsubscribe_ack() {
+        let ack = json!({
+            "channel": "subscriptionResponse",
+            "data": {
+                "method": "unsubscribe",
+                "subscription": { "type": "bbo", "coin": "BTC" }
+            }
+        });
+        assert_eq!(parse_unsubscribed_bbo_coin(&ack), Some("BTC"));
+
+        let sub_ack = json!({
+            "channel": "subscriptionResponse",
+            "data": {
+                "method": "subscribe",
+                "subscription": { "type": "bbo", "coin": "BTC" }
+            }
+        });
+        assert_eq!(parse_unsubscribed_bbo_coin(&sub_ack), None);
+
+        let trades_ack = json!({
+            "channel": "subscriptionResponse",
+            "data": {
+                "method": "unsubscribe",
+                "subscription": { "type": "trades", "coin": "BTC" }
+            }
+        });
+        assert_eq!(parse_unsubscribed_bbo_coin(&trades_ack), None);
     }
 
     #[rstest]
@@ -859,7 +1088,7 @@ mod tests {
             },
         ];
 
-        assert_eq!(pick_winner_slot(WsSelectMode::MarketData, &stats), 2);
+        assert_eq!(pick_winner_slot(WsSelectMode::MarketData, &stats), Some(2));
     }
 
     #[rstest]

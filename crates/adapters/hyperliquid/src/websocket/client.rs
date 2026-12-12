@@ -401,8 +401,10 @@ impl HyperliquidWebSocketClient {
                      use SocketControl endpoint wiring for selected-socket state events"
                 );
             }
+            let url_origin = self.url.origin();
             match super::select::connect_and_select_ws(
                 &cfg,
+                &url_origin,
                 &self.rate_limits,
                 self.socket_endpoint.as_ref(),
                 message_handler,

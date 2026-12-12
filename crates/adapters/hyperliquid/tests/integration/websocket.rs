@@ -72,6 +72,9 @@ struct TestServerState {
     conn_post_delays_ms: Arc<tokio::sync::Mutex<std::collections::HashMap<usize, u64>>>,
     conn_bbo_delays_ms: Arc<tokio::sync::Mutex<std::collections::HashMap<usize, u64>>>,
     post_conn_log: Arc<tokio::sync::Mutex<Vec<usize>>>,
+    unsub_ack_delay_ms: Arc<AtomicU64>,
+    drop_all_after_first_text: Arc<AtomicBool>,
+    reject_upgrades_after: Arc<AtomicUsize>,
 }
 
 impl Default for TestServerState {
@@ -94,6 +97,9 @@ impl Default for TestServerState {
             ),
             conn_bbo_delays_ms: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             post_conn_log: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            unsub_ack_delay_ms: Arc::new(AtomicU64::new(0)),
+            drop_all_after_first_text: Arc::new(AtomicBool::new(false)),
+            reject_upgrades_after: Arc::new(AtomicUsize::new(usize::MAX)),
         }
     }
 }
@@ -145,6 +151,13 @@ async fn handle_ws_upgrade(
     ws: WebSocketUpgrade,
     State(state): State<Arc<TestServerState>>,
 ) -> Response {
+    use axum::response::IntoResponse;
+
+    let limit = state.reject_upgrades_after.load(Ordering::Relaxed);
+    if state.total_connections.load(Ordering::Relaxed) >= limit {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+
     let upgrade_delay_ms = state.next_upgrade_delay_ms.swap(0, Ordering::Relaxed);
     if upgrade_delay_ms > 0 {
         tokio::time::sleep(Duration::from_millis(upgrade_delay_ms)).await;
@@ -308,6 +321,50 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                                     .unwrap_or("unknown");
                                 let mut subs = state.subscriptions.lock().await;
                                 subs.retain(|(t, _)| t != sub_type);
+                                drop(subs);
+
+                                let ack_delay_ms = state.unsub_ack_delay_ms.load(Ordering::Relaxed);
+                                if ack_delay_ms > 0 {
+                                    tokio::time::sleep(Duration::from_millis(ack_delay_ms)).await;
+                                    if sub_type == "bbo" {
+                                        let coin = subscription
+                                            .get("coin")
+                                            .and_then(|c| c.as_str())
+                                            .unwrap_or("BTC");
+                                        let inflight_bbo = json!({
+                                            "channel": "bbo",
+                                            "data": {
+                                                "coin": coin,
+                                                "time": 1_703_875_200_999_u64,
+                                                "bbo": [
+                                                    {"px": "98455.00", "sz": "1.0", "n": 1},
+                                                    {"px": "98456.00", "sz": "1.0", "n": 1}
+                                                ]
+                                            }
+                                        });
+                                        if socket
+                                            .send(Message::Text(inflight_bbo.to_string().into()))
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    let ack = json!({
+                                        "channel": "subscriptionResponse",
+                                        "data": {
+                                            "method": "unsubscribe",
+                                            "subscription": subscription,
+                                        }
+                                    });
+                                    if socket
+                                        .send(Message::Text(ack.to_string().into()))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
                             }
                         }
                         Some("ping") => {
@@ -396,7 +453,9 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
             _ => {}
         }
 
-        if state.drop_next_connection.load(Ordering::Relaxed) {
+        if state.drop_all_after_first_text.load(Ordering::Relaxed)
+            || state.drop_next_connection.load(Ordering::Relaxed)
+        {
             let _ = socket.send(Message::Close(None)).await;
             break;
         }
@@ -2963,4 +3022,104 @@ async fn test_multi_ws_select_market_data_picks_earliest_bbo_and_drains_probes()
     );
 
     client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_multi_ws_select_market_data_waits_for_unsub_ack_and_drains_delayed_bbo() {
+    let state = Arc::new(TestServerState::default());
+    // Exceeds WINNER_DRAIN_IDLE (35ms) so drain must wait for explicit unsubscribe acks.
+    state.unsub_ack_delay_ms.store(75, Ordering::Relaxed);
+    {
+        let mut bbo_delays = state.conn_bbo_delays_ms.lock().await;
+        bbo_delays.insert(0, 120);
+        bbo_delays.insert(1, 2);
+    }
+    let addr = start_ws_server(state.clone()).await;
+    let ws_url = format!("ws://{addr}/ws");
+
+    let mut client = HyperliquidWebSocketClient::new(
+        Some(ws_url),
+        HyperliquidEnvironment::Mainnet,
+        None,
+        TransportBackend::default(),
+        None,
+    )
+    .with_ws_selection(
+        2,
+        Duration::from_millis(250),
+        nautilus_hyperliquid::websocket::WsSelectMode::MarketData,
+    );
+    cache_test_instruments(&mut client);
+
+    client.connect().await.expect("multi-ws connect failed");
+    wait_until_active(&client, 2.0).await.unwrap();
+
+    // The in-flight BBO sent 75ms after unsubscribe (before the ack) must not leak into live data.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), client.next_event())
+            .await
+            .is_err()
+    );
+
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_multi_ws_select_rejects_all_inactive_candidates() {
+    let state = Arc::new(TestServerState::default());
+    state
+        .drop_all_after_first_text
+        .store(true, Ordering::Relaxed);
+    state.reject_upgrades_after.store(2, Ordering::Relaxed);
+    let addr = start_ws_server(state.clone()).await;
+    let ws_url = format!("ws://{addr}/ws");
+
+    let mut client = HyperliquidWebSocketClient::new(
+        Some(ws_url),
+        HyperliquidEnvironment::Mainnet,
+        None,
+        TransportBackend::default(),
+        None,
+    )
+    .with_ws_selection(
+        2,
+        Duration::from_millis(200),
+        nautilus_hyperliquid::websocket::WsSelectMode::ExecutionPost,
+    );
+
+    let err = client
+        .connect()
+        .await
+        .expect_err("selection must not promote an inactive candidate");
+    assert!(
+        err.to_string().contains("became inactive"),
+        "unexpected error: {err}"
+    );
+    assert!(!client.is_active());
+}
+
+#[tokio::test]
+async fn test_multi_ws_select_redacts_credentials_in_connection_failure_error() {
+    let ws_url = "ws://secret-user:secret-pass@127.0.0.1:1/ws?token=secret-token".to_string();
+    let mut client = HyperliquidWebSocketClient::new(
+        Some(ws_url),
+        HyperliquidEnvironment::Mainnet,
+        None,
+        TransportBackend::default(),
+        None,
+    )
+    .with_ws_selection(
+        2,
+        Duration::from_millis(150),
+        nautilus_hyperliquid::websocket::WsSelectMode::ExecutionPost,
+    );
+
+    let err = client
+        .connect()
+        .await
+        .expect_err("connecting to closed port must fail");
+    let message = format!("{err:#}");
+    assert!(!message.contains("secret-user"), "leaked user: {message}");
+    assert!(!message.contains("secret-pass"), "leaked pass: {message}");
+    assert!(!message.contains("secret-token"), "leaked token: {message}");
 }
