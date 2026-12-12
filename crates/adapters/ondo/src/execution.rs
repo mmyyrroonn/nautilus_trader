@@ -1604,12 +1604,6 @@ impl ObservedOrders {
         self.index.contains_key(venue_order_id)
     }
 
-    fn contains_client_id(&self, client_order_id: &str) -> bool {
-        self.entries
-            .iter()
-            .any(|payload| payload.client_order_id() == Some(client_order_id))
-    }
-
     fn is_terminal(&self, venue_order_id: &str) -> bool {
         self.index
             .get(venue_order_id)
@@ -3301,7 +3295,7 @@ impl OndoReconciliationPass<'_> {
             machine.conclude_pass(&reading, self.now);
             machine.last_judgment().cloned().unwrap_or_default()
         };
-        if !self.completed_fill_ids.is_empty() {
+        if !judgment.is_uncertain() && !self.completed_fill_ids.is_empty() {
             *account.prior_completed_fill_ids.write() =
                 std::mem::take(&mut self.completed_fill_ids);
         }
@@ -4672,28 +4666,31 @@ impl OndoAccountRuntime {
             query = query.with_cursor(cursor);
         }
 
-        let mut missing_refs: Vec<String> = {
+        let mut missing_orders: Vec<(ClientOrderId, String)> = {
             let state = self.reporter.state.read();
             state
                 .orders
                 .values()
                 .filter(|order| !order.is_settled())
-                .filter(|order| match order.venue_order_id {
-                    Some(venue_id) => !observed.contains_venue_id(venue_id.as_str()),
-                    None => !observed.contains_client_id(order.client_order_id.as_str()),
-                })
-                .map(|order| match order.venue_order_id {
-                    Some(venue_id) => venue_id.to_string(),
-                    None => client_lookup_value(order.client_order_id.as_str()),
+                .filter_map(|order| {
+                    let venue_id = order.venue_order_id?;
+                    (!observed.contains_venue_id(venue_id.as_str()))
+                        .then(|| (order.client_order_id, venue_id.to_string()))
                 })
                 .collect()
         };
-        missing_refs.sort();
+        if !missing_orders.is_empty() {
+            let machine = self.reconciliation.read();
+            missing_orders.retain(|(client_order_id, _)| {
+                machine.uncertain_outcome(client_order_id).is_none()
+            });
+        }
+        missing_orders.sort_by(|(_, left), (_, right)| left.cmp(right));
 
-        for order_ref in missing_refs {
+        for (client_order_id, venue_id) in missing_orders {
             match self
                 .http_client
-                .get_order(&order_ref, OndoRequestPriority::High)
+                .get_order(&venue_id, OndoRequestPriority::High)
                 .await
             {
                 Ok(payload) => {
@@ -4701,12 +4698,20 @@ impl OndoAccountRuntime {
                     self.apply_order(&payload);
                 }
                 Err(OndoHttpError::RequestRejected { status: 404, .. }) => {
-                    log::debug!(
-                        "Ondo tracked order {order_ref} returned 404 during bounded reconciliation"
+                    log::warn!(
+                        "Ondo acknowledged unsettled order {client_order_id} ({venue_id}) \
+                         returned 404 during bounded reconciliation"
+                    );
+                    self.note_lost_reports(
+                        1,
+                        format!(
+                            "acknowledged unsettled order {client_order_id} ({venue_id}) returned \
+                             404 during reconciliation"
+                        ),
                     );
                 }
                 Err(error) => {
-                    anyhow::bail!("tracked order {order_ref} could not be read: {error}");
+                    anyhow::bail!("tracked order {venue_id} could not be read: {error}");
                 }
             }
         }

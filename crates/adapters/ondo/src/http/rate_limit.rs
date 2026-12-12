@@ -237,6 +237,7 @@ pub struct OndoRateBudget {
     priority_waiters: Arc<AtomicUsize>,
     priority_changed: Arc<Notify>,
     cancel_waiters: Arc<AtomicUsize>,
+    global_gate: Arc<LaneGate>,
     lanes: Arc<[LaneGate; 3]>,
     paced: bool,
 }
@@ -270,6 +271,7 @@ impl OndoRateBudget {
             priority_waiters: Arc::new(AtomicUsize::new(0)),
             priority_changed: Arc::new(Notify::new()),
             cancel_waiters: Arc::new(AtomicUsize::new(0)),
+            global_gate: Arc::new(LaneGate::default()),
             lanes: Arc::new([
                 LaneGate::default(),
                 LaneGate::default(),
@@ -292,9 +294,7 @@ impl OndoRateBudget {
     /// Extends the shared cooldown across all lanes.
     pub fn defer(&self, duration: Duration) {
         let until = tokio::time::Instant::now() + duration;
-        for lane in &*self.lanes {
-            lane.defer_until(until);
-        }
+        self.global_gate.defer_until(until);
         self.priority_changed.notify_waiters();
     }
 
@@ -310,6 +310,12 @@ impl OndoRateBudget {
             && self.cancel_waiters.load(Ordering::Acquire) != 0)
             || (priority == OndoRequestPriority::Normal
                 && self.priority_waiters.load(Ordering::Acquire) != 0)
+    }
+
+    async fn ready_paced(&self) {
+        self.global_gate.wait_cooldown_until_expired().await;
+        let bucket = [Ustr::from(ONDO_REST_BUCKET)];
+        self.limiter.await_keys_ready(Some(&bucket)).await;
     }
 
     async fn acquire_paced_slot(&self, lane: &LaneGate, priority: OndoRequestPriority) -> bool {
@@ -346,13 +352,10 @@ impl OndoRateBudget {
                 drop(turn);
                 continue;
             }
-            let bucket = [Ustr::from(ONDO_REST_BUCKET)];
             tokio::select! {
                 biased;
                 () = &mut changed => { drop(turn); }
-                () = self.limiter.await_keys_ready(Some(&bucket)) => {
-                    return true;
-                }
+                () = self.ready_paced() => { return true; }
             }
         }
     }
@@ -362,8 +365,13 @@ impl OndoRateBudget {
     pub async fn acquire_lane(&self, lane: OndoRateLane, priority: OndoRequestPriority) {
         let lane_gate = &self.lanes[lane.index()];
         if !self.paced {
-            lane_gate.wait_cooldown(priority).await;
-            return;
+            loop {
+                lane_gate.wait_cooldown(priority).await;
+                self.global_gate.wait_cooldown(priority).await;
+                if !lane_gate.is_deferred() {
+                    return;
+                }
+            }
         }
 
         loop {
@@ -898,5 +906,61 @@ mod tests {
         }
         assert!(blocked_read.is_finished());
         blocked_read.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_with_quota_and_global_defer_preserves_cross_lane_cancel_first_priority() {
+        let budget = OndoRateBudget::with_quota(*ONDO_REST_QUOTA);
+        budget.defer(Duration::from_secs(2));
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for (label, lane, priority) in [
+            (
+                "create",
+                OndoRateLane::OrderCreate,
+                OndoRequestPriority::Normal,
+            ),
+            ("read", OndoRateLane::Read, OndoRequestPriority::High),
+            (
+                "cancel",
+                OndoRateLane::OrderCancel,
+                OndoRequestPriority::Cancel,
+            ),
+        ] {
+            let b = budget.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                b.acquire_lane(lane, priority).await;
+                tx.send(label).unwrap();
+            });
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        assert!(rx.try_recv().is_err(), "all lanes wait during global defer");
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(rx.try_recv(), Ok("cancel"));
+        assert!(
+            rx.try_recv().is_err(),
+            "cancel takes the first replenished slot ahead of high and normal across lanes"
+        );
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(rx.try_recv(), Ok("read"));
+        assert!(rx.try_recv().is_err());
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(rx.try_recv(), Ok("create"));
     }
 }

@@ -6222,3 +6222,363 @@ async fn test_failed_reconciliation_pass_does_not_commit_fill_watermark() {
         mock.targets(),
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_acknowledged_unsettled_order_404_during_bounded_reconciliation_marks_account_uncertain()
+ {
+    let historical_orders: Vec<String> = (0..100)
+        .map(|i| {
+            api_order(
+                &format!("hist-ord-{i}"),
+                &format!("hist-cid-{i}"),
+                "canceled",
+                "0.00",
+            )
+        })
+        .collect();
+    let page1_orders = orders_page(&historical_orders, Some("page-2"));
+    let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let route_phase = Arc::clone(&phase);
+
+    let mock =
+        MockServer::start_routed(
+            move |req| match (req.method.as_str(), req.target.as_str()) {
+                ("POST", "/v1/perps/orders") => Reply::ok(envelope(&api_order(
+                    VENUE_ORDER_ID,
+                    CLIENT_ORDER_ID,
+                    "open",
+                    "0.00",
+                ))),
+                ("GET", target) if target.contains("cursor=page-2") => Reply::answer(
+                    500,
+                    r#"{"success":false,"error":"historical page 2 must not be fetched"}"#,
+                ),
+                ("GET", "/v1/perps/orders") => {
+                    if route_phase.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                        Reply::ok(orders_page(&[], None))
+                    } else {
+                        Reply::ok(page1_orders.clone())
+                    }
+                }
+                ("GET", "/v1/perps/orders?status=open") => Reply::ok(orders_page(&[], None)),
+                ("GET", target) if target == format!("/v1/perps/orders/{VENUE_ORDER_ID}") => {
+                    Reply::answer(404, r#"{"success":false,"error":"order not found"}"#)
+                }
+                ("GET", "/v1/perps/fills") => Reply::ok(fills_page(&[], None)),
+                ("GET", "/v1/perps/positions") => Reply::ok(envelope("[]")),
+                ("GET", "/v1/perps/balance") => Reply::ok(envelope(&balance_json())),
+                ("GET", "/v1/perps/funding_fees") => Reply::ok(page_of_funding(&[])),
+                _ => Reply::answer(
+                    500,
+                    format!(
+                        r#"{{"success":false,"error":"unexpected {} {}"}}"#,
+                        req.method, req.target
+                    ),
+                ),
+            },
+        )
+        .await;
+
+    let harness = recovered_harness(&mock).await;
+    let order = limit_order(CLIENT_ORDER_ID, OrderSide::Buy);
+    seed_order(&harness, &order);
+    harness
+        .client
+        .submit_order(submit_command(&order))
+        .expect("submit order");
+
+    let start = Instant::now();
+    while !harness
+        .client
+        .order_state(&client_order_id(CLIENT_ORDER_ID))
+        .is_some_and(|s| s.accepted)
+    {
+        assert!(start.elapsed() <= Duration::from_secs(5), "order accepted");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    phase.store(1, std::sync::atomic::Ordering::SeqCst);
+    let judgment = harness
+        .client
+        .reconcile_account(secs(2))
+        .await
+        .expect("pass concludes uncertain rather than silently Ready");
+
+    assert!(
+        judgment.is_uncertain(),
+        "404 on acknowledged unsettled order must make judgment uncertain: {judgment:?}",
+    );
+    assert!(
+        judgment
+            .findings
+            .iter()
+            .any(|finding| matches!(finding, Finding::LostReports { .. })),
+        "404 on acknowledged unsettled order must record lost report: {judgment:?}",
+    );
+    assert_eq!(
+        harness.client.reconciliation_state(),
+        ReconciliationState::Uncertain,
+    );
+    assert!(!harness.client.can_submit_new_orders());
+    assert!(
+        !mock.targets().iter().any(|t| t.contains("cursor=page-2")),
+        "historical page 2 must never be requested: {:?}",
+        mock.targets(),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_unknown_submission_and_unconfirmed_cancel_are_not_point_queried_by_bounded_read_orders()
+ {
+    let historical_orders: Vec<String> = (0..100)
+        .map(|i| {
+            api_order(
+                &format!("hist-ord-{i}"),
+                &format!("hist-cid-{i}"),
+                "canceled",
+                "0.00",
+            )
+        })
+        .collect();
+    let page1_orders = orders_page(&historical_orders, Some("page-2"));
+    let unknown_cid = "ondo-unknown-sub-1";
+    let cancel_cid = "ondo-unconfirmed-cancel-1";
+    let cancel_vid = "venue-unconfirmed-cancel-1";
+
+    let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let route_phase = Arc::clone(&phase);
+
+    let mock =
+        MockServer::start_routed(
+            move |req| match (req.method.as_str(), req.target.as_str()) {
+                ("POST", "/v1/perps/orders") => {
+                    if req.body.contains(cancel_cid) {
+                        Reply::ok(envelope(&api_order(cancel_vid, cancel_cid, "open", "0.00")))
+                    } else {
+                        Reply::answer(500, r#"{"success":false,"error":"gateway"}"#)
+                    }
+                }
+                ("DELETE", target) if target == format!("/v1/perps/orders/{cancel_vid}") => {
+                    Reply::answer(500, r#"{"success":false,"error":"cancel timeout"}"#)
+                }
+                ("GET", target) if target == format!("/v1/perps/orders/{cancel_vid}") => {
+                    // Terminal 404 on the cancel's immediate confirming lookup avoids HTTP 5xx retries
+                    // while still leaving the cancel unconfirmed.
+                    Reply::answer(404, r#"{"success":false,"error":"not found"}"#)
+                }
+                ("GET", target) if target.contains("cursor=page-2") => Reply::answer(
+                    500,
+                    r#"{"success":false,"error":"historical page 2 must not be fetched"}"#,
+                ),
+                ("GET", "/v1/perps/orders") => {
+                    if route_phase.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                        Reply::ok(orders_page(&[], None))
+                    } else {
+                        Reply::ok(page1_orders.clone())
+                    }
+                }
+                ("GET", "/v1/perps/orders?status=open") => Reply::ok(orders_page(&[], None)),
+                ("GET", "/v1/perps/fills") => Reply::ok(fills_page(&[], None)),
+                ("GET", "/v1/perps/positions") => Reply::ok(envelope("[]")),
+                ("GET", "/v1/perps/balance") => Reply::ok(envelope(&balance_json())),
+                ("GET", "/v1/perps/funding_fees") => Reply::ok(page_of_funding(&[])),
+                _ => Reply::answer(
+                    500,
+                    format!(
+                        r#"{{"success":false,"error":"unexpected {} {}"}}"#,
+                        req.method, req.target
+                    ),
+                ),
+            },
+        )
+        .await;
+
+    let harness = recovered_harness(&mock).await;
+
+    // 1) Create an acknowledged order, then trigger an unconfirmed cancel on it.
+    let cancel_order = limit_order(cancel_cid, OrderSide::Buy);
+    seed_order(&harness, &cancel_order);
+    harness
+        .client
+        .submit_order(submit_command(&cancel_order))
+        .expect("submit order to cancel");
+    let start = Instant::now();
+    while !harness
+        .client
+        .order_state(&client_order_id(cancel_cid))
+        .is_some_and(|s| s.accepted)
+    {
+        assert!(start.elapsed() <= Duration::from_secs(5), "order accepted");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 2) Submit a second order whose POST fails so it becomes an unknown submission.
+    let unknown_order = limit_order(unknown_cid, OrderSide::Buy);
+    seed_order(&harness, &unknown_order);
+    harness
+        .client
+        .submit_order(submit_command(&unknown_order))
+        .expect("submit unknown order");
+    let start = Instant::now();
+    while harness.client.unknown_submissions().is_empty() {
+        assert!(
+            start.elapsed() <= Duration::from_secs(5),
+            "unknown submission recorded"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 3) Cancel the first order; its DELETE + immediate confirming lookup fail, leaving it in
+    // unconfirmed_cancels.
+    harness
+        .client
+        .cancel_order(cancel_command(&cancel_order))
+        .expect("cancel order");
+    let start = Instant::now();
+    while harness.client.unconfirmed_cancels().is_empty() {
+        assert!(
+            start.elapsed() <= Duration::from_secs(5),
+            "unconfirmed cancel recorded"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Wait for the cancel task's own immediate confirming GET (4 retries max -> finishes quickly)
+    // to drain before starting the bounded reconciliation pass.
+    let start = Instant::now();
+    while !mock
+        .targets()
+        .iter()
+        .any(|t| t == &format!("/v1/perps/orders/{cancel_vid}"))
+    {
+        assert!(
+            start.elapsed() <= Duration::from_secs(5),
+            "cancel confirming lookup ran"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    phase.store(1, std::sync::atomic::Ordering::SeqCst);
+    let targets_before = mock.targets().len();
+
+    let judgment = harness
+        .client
+        .reconcile_account(secs(2))
+        .await
+        .expect("bounded pass completes without probing probe-owned orders");
+
+    assert!(judgment.is_uncertain());
+    assert_eq!(harness.client.unknown_submissions().len(), 1);
+    assert_eq!(harness.client.unconfirmed_cancels().len(), 1);
+
+    let pass_targets = &mock.targets()[targets_before..];
+    assert!(
+        !pass_targets
+            .iter()
+            .any(|t| t.contains(unknown_cid) || t.contains(cancel_vid)),
+        "read_orders must not bypass probe_unknown_submissions for unknown submissions or \
+         unconfirmed cancels: {pass_targets:?}",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_uncertain_reconciliation_pass_does_not_commit_fill_watermark() {
+    let historical_fills: Vec<String> = (0..60)
+        .map(|i| {
+            api_fill(
+                &format!("hist-fill-{i}"),
+                &format!("foreign-ord-{i}"),
+                &format!("foreign-cid-{i}"),
+                "0.1",
+            )
+        })
+        .collect();
+    let pass1_fills = fills_page(&historical_fills, Some("fills-page-2"));
+    let pass2_page1 = fills_page(
+        &[api_fill(
+            "hist-fill-0",
+            "foreign-ord-0",
+            "foreign-cid-0",
+            "0.1",
+        )],
+        Some("cursor-repeat"),
+    );
+    let pass2_page2 = fills_page(
+        &[api_fill(
+            "hist-fill-1",
+            "foreign-ord-1",
+            "foreign-cid-1",
+            "0.1",
+        )],
+        Some("cursor-repeat"),
+    );
+
+    let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let route_phase = Arc::clone(&phase);
+
+    let mock = MockServer::start_routed(move |req| {
+        let current_phase = route_phase.load(std::sync::atomic::Ordering::SeqCst);
+        match (req.method.as_str(), req.target.as_str()) {
+            ("GET", "/v1/perps/orders") => Reply::ok(orders_page(&[], None)),
+            ("GET", "/v1/perps/fills") => {
+                if current_phase == 0 {
+                    Reply::ok(pass1_fills.clone())
+                } else {
+                    Reply::ok(pass2_page1.clone())
+                }
+            }
+            ("GET", target) if target.contains("cursor=cursor-repeat") => {
+                Reply::ok(pass2_page2.clone())
+            }
+            ("GET", "/v1/perps/positions") => Reply::ok(envelope("[]")),
+            ("GET", "/v1/perps/balance") => Reply::ok(envelope(&balance_json())),
+            ("GET", "/v1/perps/funding_fees") => Reply::ok(page_of_funding(&[])),
+            _ => Reply::answer(
+                500,
+                format!(
+                    r#"{{"success":false,"error":"unexpected {} {}"}}"#,
+                    req.method, req.target
+                ),
+            ),
+        }
+    })
+    .await;
+
+    let mut harness = build_harness(&mock, sandbox_config());
+    harness.client.start().expect("start");
+    harness.client.connect().await.expect("connect");
+    harness.client.begin_recovery(secs(1));
+
+    // Simulate a lost/conflicting fill report recorded before commit: Pass 1 returns Ok(judgment)
+    // with judgment.is_uncertain() == true and clears lost_reports, so it must NOT advance
+    // prior_completed_fill_ids.
+    harness.client.account().note_lost_reports(
+        1,
+        "fill evidence conflicts with durable owned identity".to_string(),
+    );
+    let pass1_judgment = harness
+        .client
+        .reconcile_account(secs(1))
+        .await
+        .expect("pass 1 concludes with uncertain judgment");
+    assert!(pass1_judgment.is_uncertain());
+    assert_eq!(
+        harness.client.reconciliation_state(),
+        ReconciliationState::Uncertain,
+    );
+
+    // Pass 2 must NOT treat hist-fill-0 as a committed watermark hit; it walks Page 2 and fails on
+    // the repeated cursor.
+    phase.store(1, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        harness.client.reconcile_account(secs(2)).await.is_err(),
+        "uncertain pass must not commit fill watermark",
+    );
+    assert!(
+        mock.targets()
+            .iter()
+            .any(|t| t.contains("cursor=cursor-repeat")),
+        "pass 2 must walk page 2 after uncertain pass 1: {:?}",
+        mock.targets(),
+    );
+}
