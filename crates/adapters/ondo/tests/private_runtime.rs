@@ -83,7 +83,7 @@ use nautilus_ondo::{
         enums::OndoEnvironment,
     },
     config::OndoExecutionClientConfig,
-    execution::{OndoExecutionClient, OndoStreamIngestion},
+    execution::{OndoExecutionClient, OndoFillApplication, OndoStreamIngestion},
     http::{private::OndoApiFill, rate_limit::OndoRateBudget},
     reconciliation::{
         DeadMansSwitchState, Finding, JournalStatus, MetadataValidity, NewRiskRefusal,
@@ -1539,13 +1539,20 @@ async fn test_a_read_only_session_never_arms_the_switch_and_never_trades() {
     connect(&mut harness).await;
 
     for _ in 0..8 {
-        if harness.client.private_run_state().state == PrivateRunState::ReadOnlySynced {
+        if harness.client.reconciliation_state() == ReconciliationState::Ready {
             break;
         }
 
         let _ = harness.client.account().reconcile_account(now()).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+
+    wait_until(
+        &mut harness,
+        "a read-only synced session",
+        |client, _events| client.private_run_state().state == PrivateRunState::ReadOnlySynced,
+    )
+    .await;
 
     let switch_frames: Vec<String> = private
         .bodies()
@@ -1621,13 +1628,20 @@ async fn test_a_read_only_session_triggers_no_switch_side_effect_and_no_cancel()
     connect(&mut harness).await;
 
     for _ in 0..8 {
-        if harness.client.private_run_state().state == PrivateRunState::ReadOnlySynced {
+        if harness.client.reconciliation_state() == ReconciliationState::Ready {
             break;
         }
 
         let _ = harness.client.account().reconcile_account(now()).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+
+    wait_until(
+        &mut harness,
+        "a read-only synced session",
+        |client, _events| client.private_run_state().state == PrivateRunState::ReadOnlySynced,
+    )
+    .await;
 
     assert_eq!(
         harness.client.new_risk_refusal(),
@@ -5858,6 +5872,190 @@ async fn test_production_missing_host_dms_ack_cannot_be_forged_by_runtime_hook()
         "only the unconfirmed initial arm was sent"
     );
     let _ = harness.client.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_production_missing_report_channel_acks_blocks_readiness() {
+    let journal = JournalPath::new("reports-noack");
+    let rest = MockRest::start().await;
+    let private = MockPrivate::start(Venue::NoReportAck).await;
+    let mut config = production_config(&journal);
+    config
+        .execution_envelope
+        .as_mut()
+        .unwrap()
+        .entry_deadline_unix_nanos = now().as_u64() + 3_000_000_000;
+    let mut harness = build_harness(&rest, &private, config);
+    harness.client.start().unwrap();
+    let error = harness.client.connect().await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("production start readiness was not verified"),
+        "unexpected error: {error}",
+    );
+    assert!(
+        !switch_frames(&private).is_empty(),
+        "DMS arm was sent and acknowledged, yet missing report acks must block readiness",
+    );
+    assert_eq!(
+        harness.client.account().dead_mans_switch_state(),
+        DeadMansSwitchState::Armed,
+    );
+    assert!(harness.client.production_trade_snapshot().is_none());
+    assert_eq!(rest.writes(), 0);
+    let _ = harness.client.disconnect().await;
+
+    // Continuous production mode must likewise refuse readiness when report channels are unacked.
+    let continuous_journal = JournalPath::new("continuous-reports-noack");
+    let continuous_config = OndoExecutionClientConfig {
+        environment: OndoEnvironment::Production,
+        account_id: Some(AccountId::from("ONDO-CONTINUOUS-NOACK")),
+        allow_production_orders: true,
+        expected_venue_account_id: Some("unit-account".into()),
+        diagnostics_run_id: Some("continuous-reports-noack".into()),
+        journal_path: Some(continuous_journal.path.display().to_string()),
+        reconcile_interval_secs: 1,
+        continuous_execution: Some(
+            serde_json::from_value(serde_json::json!({
+                "instrument_ids": [NVDA],
+                "max_notional_per_order_usd": "100",
+                "max_gross_exposure_usd": "500",
+                "min_available_margin_usdc": "25",
+                "max_live_orders": 4,
+                "max_requests_per_second": 100,
+                "max_unresolved_orders": 1
+            }))
+            .unwrap(),
+        ),
+        ..sandbox_config()
+    };
+    let mut continuous = build_harness(&rest, &private, continuous_config);
+    continuous.client.start().unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), continuous.client.connect())
+            .await
+            .is_err(),
+        "continuous connect must not report ready while ordersPerps/fillsPerps are unacked",
+    );
+    assert!(
+        continuous
+            .client
+            .production_trade_snapshot()
+            .is_none_or(|snapshot| {
+                snapshot["native_ready"] == false && snapshot["reduction_ready"] == false
+            }),
+    );
+    assert_eq!(rest.writes(), 0);
+    let _ = continuous.client.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_buffered_fill_before_ack_survives_journal_checkpoint_and_restart() {
+    let journal = JournalPath::new("buffered-fill-restart");
+    let rest = MockRest::start().await;
+    let private = MockPrivate::start(Venue::Ack).await;
+
+    rest.set_create_answer("<echo>");
+    rest.hold_create();
+
+    let mut first = build_harness(&rest, &private, journal.config());
+    converge(&mut first).await;
+
+    let order = limit_order("ondo_buffered_restart");
+    seed_order(&first, &order);
+    first
+        .client
+        .submit_order(submit_command(&order))
+        .expect("submit");
+    await_mock_method(&rest, "POST", "the held create request").await;
+
+    let fill_raw = api_fill(
+        "f-buffered-restart-1",
+        "venue-buffered-1",
+        "ondo_buffered_restart",
+        "0.20",
+    );
+    let raw_fill = serde_json::value::RawValue::from_string(fill_raw.clone()).expect("json");
+    let fill = OndoApiFill::from_raw(&raw_fill).expect("valid fill");
+
+    assert_eq!(
+        first.client.apply_fill(&fill).unwrap(),
+        OndoFillApplication::Buffered,
+    );
+    assert_eq!(
+        first.client.apply_fill(&fill).unwrap(),
+        OndoFillApplication::Duplicate,
+    );
+    assert_eq!(first.client.applied_fill_count(), 0);
+
+    let _ = first.client.disconnect().await;
+
+    let written = journal_at(&journal).expect("disconnect checkpointed the journal");
+    assert_eq!(
+        written.len(),
+        0,
+        "a buffered fill before ACK must not be written into the durable fill ledger",
+    );
+    assert!(
+        written.watermark().is_none(),
+        "a buffered fill before ACK must not advance the durable fill watermark",
+    );
+    assert!(
+        written
+            .orders()
+            .iter()
+            .any(|entry| entry.client_order_id() == "ondo_buffered_restart" && !entry.accepted()),
+    );
+
+    drop(first);
+
+    // After restart, REST recovery returns the accepted/filled order, the fill, and the position.
+    rest.set_orders(&[api_order_filled(
+        "venue-buffered-1",
+        "ondo_buffered_restart",
+        "fullyfilled",
+        "0.20",
+    )]);
+    rest.set_fills(&[fill_raw]);
+    rest.set_positions(&[api_position("0.20")]);
+
+    let mut second = build_harness(&rest, &private, journal.config());
+    second.client.start().unwrap();
+    second
+        .client
+        .account()
+        .reconcile_account(now())
+        .await
+        .expect("reconciliation after restart succeeds");
+
+    assert_eq!(
+        second.client.applied_fill_count(),
+        1,
+        "the fill must apply on restart recovery instead of being dropped as Duplicate",
+    );
+    let restored_order = second
+        .client
+        .order_state(&ClientOrderId::from("ondo_buffered_restart"))
+        .expect("order restored");
+    assert_eq!(restored_order.filled, Quantity::from("0.20"));
+    assert!(restored_order.is_settled());
+
+    let mut fill_reports = Vec::new();
+    while let Ok(event) = second.exec_rx.try_recv() {
+        if let ExecutionEvent::Report(nautilus_common::messages::ExecutionReport::Fill(report)) =
+            event
+        {
+            fill_reports.push(*report);
+        }
+    }
+    assert_eq!(fill_reports.len(), 1);
+    assert_eq!(fill_reports[0].trade_id.as_str(), "f-buffered-restart-1");
+    assert_eq!(fill_reports[0].last_qty, Quantity::from("0.20"));
+    assert_eq!(
+        second.client.apply_fill(&fill).unwrap(),
+        OndoFillApplication::Duplicate,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

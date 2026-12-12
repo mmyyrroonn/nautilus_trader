@@ -5635,3 +5635,72 @@ async fn test_execution_refuses_cross_environment_credentials_before_transport()
     }
     assert!(mock.captured().is_empty());
 }
+
+#[tokio::test]
+async fn test_execution_client_requires_authoritative_fills() {
+    let mock = MockServer::start(Vec::new()).await;
+    let harness = build_harness(&mock, sandbox_config());
+
+    assert!(
+        ExecutionClient::requires_authoritative_fills(&harness.client),
+        "Ondo reconciliation must wait for authoritative fill reports instead of inferring fills",
+    );
+}
+
+#[tokio::test]
+async fn test_duplicate_buffered_fill_before_ack_is_deduplicated_and_flushed_once() {
+    let gate = Arc::new(Notify::new());
+    let mock = MockServer::start_admitted(vec![Reply::Gated {
+        gate: Arc::clone(&gate),
+        body: envelope(&order_json(
+            VENUE_ORDER_ID,
+            CLIENT_ORDER_ID,
+            "open",
+            "1.00",
+            "0.20",
+            "0.010",
+            "0.20",
+        )),
+    }])
+    .await;
+    let mut harness = recovered_harness(&mock).await;
+
+    let order = limit_order(CLIENT_ORDER_ID, OrderSide::Buy);
+    seed_order(&harness, &order);
+    harness
+        .client
+        .submit_order(submit_command(&order))
+        .expect("submit");
+    wait_for_writes(&mock, 1).await;
+
+    let f1 = fill("f-dup-buf", "0.20", "0.010");
+    assert_eq!(
+        harness.client.apply_fill(&f1).unwrap(),
+        OndoFillApplication::Buffered,
+    );
+    assert_eq!(
+        harness.client.apply_fill(&f1).unwrap(),
+        OndoFillApplication::Duplicate,
+        "a repeated fill before ACK is deduplicated against pending_fills",
+    );
+    assert_eq!(
+        harness.client.applied_fill_count(),
+        0,
+        "a buffered fill must not enter the durable fill ledger before ACK",
+    );
+
+    gate.notify_one();
+
+    let mut events = Vec::new();
+    collect_until(&mut harness, &mut events, |events| {
+        !fill_reports(events).is_empty()
+    })
+    .await;
+
+    assert_eq!(fill_reports(&events).len(), 1);
+    assert_eq!(harness.client.applied_fill_count(), 1);
+    assert_eq!(
+        harness.client.apply_fill(&f1).unwrap(),
+        OndoFillApplication::Duplicate,
+    );
+}

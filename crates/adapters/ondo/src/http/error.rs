@@ -293,6 +293,12 @@ pub enum OndoHttpError {
         /// The HTTP method the write carried, as the dispatch names it.
         method: &'static str,
     },
+    /// A signed write was refused by a local execution guard before any request was sent.
+    ///
+    /// No HTTP request left this process, so the refusal is definitive and needs no confirming
+    /// query against the venue.
+    #[error("local execution guard refused request: {0}")]
+    GuardRefused(String),
 }
 
 /// Returns `true` when a request producing this error is safe to retry.
@@ -324,7 +330,8 @@ pub fn should_retry_ondo_http_error(error: &OndoHttpError) -> bool {
         | OndoHttpError::Signing(_)
         | OndoHttpError::AuthRejected { .. }
         | OndoHttpError::NotAuthenticated { .. }
-        | OndoHttpError::WriteNotPermitted { .. } => false,
+        | OndoHttpError::WriteNotPermitted { .. }
+        | OndoHttpError::GuardRefused(_) => false,
     }
 }
 

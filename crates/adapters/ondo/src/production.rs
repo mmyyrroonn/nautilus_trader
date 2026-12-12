@@ -214,6 +214,7 @@ pub(crate) struct ProductionEvidence {
     pub identity_matched: bool,
     pub journal_healthy: bool,
     pub dms_verified: bool,
+    pub reports_acked: bool,
     pub reduction_ready: bool,
     pub available_margin_usdc: Option<Decimal>,
     pub funding_accounted_usdc: Option<Decimal>,
@@ -250,6 +251,9 @@ fn unverified_production_conditions(
     }
     if !evidence.dms_verified {
         unverified.push("dms");
+    }
+    if !evidence.reports_acked {
+        unverified.push("reports");
     }
     if evidence.unknown != 0 {
         unverified.push("unknown");
@@ -668,6 +672,13 @@ impl ProductionAuthority {
         }
     }
 
+    pub(crate) fn invalidate_snapshot(&self) {
+        let mut state = self.state.lock();
+        if !state.frozen {
+            state.snapshot = None;
+        }
+    }
+
     pub(crate) fn activity(&self) {
         let mut state = self.state.lock();
         note_activity(&mut state);
@@ -1064,6 +1075,7 @@ impl ProductionAuthority {
                     .available_margin_usdc
                     .is_none_or(|v| v < self.envelope().min_available_margin_usdc)
                 || !evidence.dms_verified
+                || !evidence.reports_acked
                 || !metadata_fresh
             {
                 return;
@@ -1608,6 +1620,7 @@ mod tests {
                     identity_matched: true,
                     journal_healthy: true,
                     dms_verified: true,
+                    reports_acked: true,
                     reduction_ready: true,
                     available_margin_usdc: Some(Decimal::from(25)),
                     funding_accounted_usdc: Some(Decimal::ZERO),
@@ -1943,6 +1956,7 @@ mod tests {
                 "identity_matched",
                 "journal",
                 "dms",
+                "reports",
                 "deadline"
             ],
         );
@@ -1952,6 +1966,7 @@ mod tests {
         evidence.identity_matched = true;
         evidence.journal_healthy = true;
         evidence.dms_verified = true;
+        evidence.reports_acked = true;
         state.dms_confirmed_deadline = Some(now + 1);
         assert!(unverified_production_conditions(&state, &evidence, now).is_empty());
 
@@ -1983,6 +1998,7 @@ mod tests {
                     identity_matched: true,
                     journal_healthy: true,
                     dms_verified: true,
+                    reports_acked: true,
                     reduction_ready: true,
                     available_margin_usdc: Some(Decimal::from(25)),
                     funding_accounted_usdc: Some(Decimal::ZERO),
@@ -2259,6 +2275,7 @@ mod tests {
                     identity_matched: true,
                     journal_healthy: true,
                     dms_verified: true,
+                    reports_acked: true,
                     reduction_ready: true,
                     available_margin_usdc: Some(Decimal::from(25)),
                     funding_accounted_usdc: Some(Decimal::ZERO),

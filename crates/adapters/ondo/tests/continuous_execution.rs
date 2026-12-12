@@ -1091,3 +1091,68 @@ async fn continuous_native_gross_limit_uses_fresh_marks_across_symbols() {
     ready(&mut harness).await;
     harness.client.disconnect().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn continuous_local_cancel_guard_refusal_emits_cancel_rejected() {
+    let journal = Journal::new();
+    let venue = Venue::start().await;
+    let mut config = configuration(&journal);
+    config
+        .continuous_execution
+        .as_mut()
+        .unwrap()
+        .max_requests_per_second = 1;
+    let mut harness = harness(&venue, config);
+    connect(&mut harness).await;
+
+    let open = order("local-cancel-refusal", NVDA, "0.05", false, true);
+    submit(&harness, &open);
+    wait(&mut harness, "resting order accepted", |client| {
+        client
+            .order_state(&ClientOrderId::from("local-cancel-refusal"))
+            .is_some_and(|state| state.accepted && state.venue_order_id.is_some())
+    })
+    .await;
+
+    // Immediately cancel within the same 1-second window so authorize_delete refuses locally
+    // before any HTTP DELETE leaves the process.
+    cancel(&harness, &open);
+
+    let began = Instant::now();
+    loop {
+        let event = tokio::time::timeout(WAIT, harness.receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let rejected = matches!(
+            &event,
+            ExecutionEvent::Order(nautilus_model::events::OrderEventAny::CancelRejected(e))
+                if e.client_order_id == ClientOrderId::from("local-cancel-refusal")
+        );
+        harness.events.push(event);
+        if rejected {
+            break;
+        }
+        assert!(
+            began.elapsed() < WAIT,
+            "local guard cancel refusal must emit OrderCancelRejected immediately",
+        );
+    }
+
+    assert!(
+        venue
+            .writes()
+            .iter()
+            .all(|request| request.method != "DELETE"),
+        "local guard refusal must not send any HTTP DELETE",
+    );
+    let unconfirmed_cancels = harness.client.unconfirmed_cancels();
+    assert!(
+        unconfirmed_cancels.is_empty(),
+        "definitive pre-send cancel refusal must not register an unconfirmed cancel: {unconfirmed_cancels:?}",
+    );
+
+    // Once the 1-second application rate window clears, disconnect cancels the resting order cleanly.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    harness.client.disconnect().await.unwrap();
+}

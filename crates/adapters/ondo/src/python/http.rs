@@ -135,7 +135,12 @@ impl OndoHttpClient {
     ///
     /// Raises on a transport or classification error, or on a body that is not UTF-8 JSON.
     #[pyo3(name = "get_status")]
-    #[gen_stub(override_return_type(type_repr = "dict[str, typing.Any]", imports = ("typing",)))]
+    #[gen_stub(
+        override_return_type(
+            type_repr = "typing.Awaitable[dict[str, typing.Any]]",
+            imports = ("typing",),
+        ),
+    )]
     fn py_get_status<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
 
@@ -160,7 +165,12 @@ impl OndoHttpClient {
     /// Raises on a transport or classification error, on a body that is not market metadata per the
     /// rules above, or on a body that is not UTF-8 JSON.
     #[pyo3(name = "get_markets")]
-    #[gen_stub(override_return_type(type_repr = "dict[str, typing.Any]", imports = ("typing",)))]
+    #[gen_stub(
+        override_return_type(
+            type_repr = "typing.Awaitable[dict[str, typing.Any]]",
+            imports = ("typing",),
+        ),
+    )]
     fn py_get_markets<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
 
@@ -202,7 +212,12 @@ impl OndoHttpClient {
     /// Raises on a transport or classification error, on an envelope that is not the documented
     /// `GenericResponse` shape, and on a venue that publishes no contracts at all.
     #[pyo3(name = "get_contracts")]
-    #[gen_stub(override_return_type(type_repr = "list[dict[str, typing.Any]]", imports = ("typing",)))]
+    #[gen_stub(
+        override_return_type(
+            type_repr = "typing.Awaitable[list[dict[str, typing.Any]]]",
+            imports = ("typing",),
+        ),
+    )]
     fn py_get_contracts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
 
@@ -241,7 +256,12 @@ impl OndoHttpClient {
     /// does not carry a requested instrument, carries an unusable increment for one, or reports a
     /// status for one that cannot be classified.
     #[pyo3(name = "load_instrument_definitions")]
-    #[gen_stub(override_return_type(type_repr = "list[typing.Any]", imports = ("typing",)))]
+    #[gen_stub(
+        override_return_type(
+            type_repr = "typing.Awaitable[list[typing.Any]]",
+            imports = ("typing",),
+        ),
+    )]
     fn py_load_instrument_definitions<'py>(
         &self,
         py: Python<'py>,

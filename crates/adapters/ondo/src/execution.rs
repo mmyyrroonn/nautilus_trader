@@ -1074,25 +1074,31 @@ impl OndoReporter {
         {
             let mut state = self.state.write();
 
-            if !state.fills.record(account_id, fill.id()) {
+            if state.fills.contains(account_id, fill.id()) {
                 return Ok(OndoFillApplication::Duplicate);
             }
 
-            state.observe_fill(ts_event);
-
             let Some(entry) = state.orders.get_mut(&client_order_id) else {
-                state.fills.forget(account_id, fill.id());
-
                 return Ok(OndoFillApplication::Untracked);
             };
 
             if !entry.accepted {
+                if entry
+                    .pending_fills
+                    .iter()
+                    .any(|pending| pending.id() == fill.id())
+                {
+                    return Ok(OndoFillApplication::Duplicate);
+                }
+
                 entry.pending_fills.push(fill.clone());
 
                 return Ok(OndoFillApplication::Buffered);
             }
 
             entry.filled = add_quantity(entry.filled, quantity)?;
+            state.fills.record(account_id, fill.id());
+            state.observe_fill(ts_event);
         }
 
         // The fill may be the one a terminal reading was waiting for: a report that arrived first
@@ -1224,29 +1230,40 @@ impl OndoReporter {
             }
         };
 
+        let account_id = self.account_id;
         let quantity = report.last_qty;
+        let ts_event = report.ts_event;
+
+        {
+            let mut state = self.state.write();
+
+            if state.fills.contains(account_id, fill.id()) {
+                return;
+            }
+
+            let Some(entry) = state.orders.get_mut(client_order_id) else {
+                return;
+            };
+
+            let updated = match add_quantity(entry.filled, quantity) {
+                Ok(updated) => updated,
+                Err(error) => {
+                    log::error!(
+                        "Ondo order {client_order_id} could not be credited {quantity}: {error}"
+                    );
+
+                    return;
+                }
+            };
+
+            entry.filled = updated;
+            // The total moved, so whether a terminal reading is satisfied may have moved with it.
+            entry.resolved = entry.is_settled();
+            state.fills.record(account_id, fill.id());
+            state.observe_fill(ts_event);
+        }
 
         self.emitter.send_fill_report(report);
-
-        if let Err(error) = self.credit(client_order_id, quantity) {
-            log::error!("Ondo order {client_order_id} could not be credited {quantity}: {error}");
-
-            return;
-        }
-
-        // The total moved, so whether a terminal reading is satisfied may have moved with it.
-        self.settle(client_order_id);
-    }
-
-    /// Adds an applied fill's quantity to its order's total.
-    fn credit(&self, client_order_id: &ClientOrderId, quantity: Quantity) -> anyhow::Result<()> {
-        let mut state = self.state.write();
-
-        if let Some(entry) = state.orders.get_mut(client_order_id) {
-            entry.filled = add_quantity(entry.filled, quantity)?;
-        }
-
-        Ok(())
     }
 
     /// Returns the order reference a cancel or a query for this order should use.
@@ -2045,6 +2062,7 @@ impl OndoExecutionClient {
                 .map(|path| JournalHandle::new(std::path::PathBuf::from(path))),
             account_state_published: Arc::new(AtomicU64::new(0)),
             account_identity: Arc::new(RwLock::new(OndoAccountIdentity::Unknown)),
+            private_reports_acked: Arc::new(AtomicBool::new(false)),
             production: production.clone(),
             production_quotes: Arc::new(RwLock::new(BTreeMap::new())),
         };
@@ -2059,6 +2077,7 @@ impl OndoExecutionClient {
             let machine = Arc::clone(&reconciliation);
             let journal = account.journal.clone();
             let identity = Arc::clone(&account.account_identity);
+            let reports_acked = Arc::clone(&account.private_reports_acked);
             let quotes = Arc::clone(&account.production_quotes);
             guard
                 .bind(Arc::new(move |checkpoint| {
@@ -2069,13 +2088,16 @@ impl OndoExecutionClient {
                     if checkpoint {
                         journal.write(reporter.account_id, now, &state, &machine);
                     }
+                    let reports_acked = reports_acked.load(Ordering::SeqCst);
                     Ok(crate::production::ProductionEvidence {
                         ready: matches!(machine.admission(now), Admission::Granted { .. })
-                            && machine.reading_is_fresh(now),
+                            && machine.reading_is_fresh(now)
+                            && reports_acked,
                         reduction_ready: machine.reading_is_fresh(now)
                             && machine
                                 .last_judgment()
-                                .is_some_and(|j| j.permits_owned_reduction()),
+                                .is_some_and(|j| j.permits_owned_reduction())
+                            && reports_acked,
                         identity_matched: *identity.read() == OndoAccountIdentity::Matched,
                         journal_healthy: journal.is_active()
                             && journal.write_failures() == 0
@@ -2085,6 +2107,7 @@ impl OndoExecutionClient {
                             machine.dead_mans_switch().state_at(now),
                             DeadMansSwitchState::Armed
                         ),
+                        reports_acked,
                         funding_accounted_usdc: match machine.funding().reconciliation() {
                             FundingReconciliation::Reconciled { accounted } => Some(accounted),
                             _ => None,
@@ -3186,6 +3209,9 @@ pub struct OndoAccountRuntime {
     account_state_published: Arc<AtomicU64>,
     /// The authenticated account identity, once it has been compared.
     account_identity: Arc<RwLock<OndoAccountIdentity>>,
+    /// Whether the active private WebSocket session has acknowledged both report channels
+    /// (`ordersPerps` and `fillsPerps`).
+    private_reports_acked: Arc<AtomicBool>,
     production: Option<Arc<crate::production::ProductionAuthority>>,
     production_quotes: Arc<RwLock<BTreeMap<InstrumentId, QuoteTick>>>,
 }
@@ -3865,11 +3891,30 @@ impl OndoAccountRuntime {
         self.reconciliation.read().dead_mans_switch().renewals()
     }
 
+    /// Records whether the active private WebSocket session has acknowledged both report channels
+    /// (`ordersPerps` and `fillsPerps`).
+    pub(crate) fn set_private_reports_acked(&self, acked: bool) {
+        let previous = self.private_reports_acked.swap(acked, Ordering::SeqCst);
+        if previous
+            && !acked
+            && let Some(guard) = &self.production
+        {
+            guard.invalidate_snapshot();
+        }
+    }
+
+    /// Returns whether the active private WebSocket session has acknowledged both report channels.
+    #[must_use]
+    pub(crate) fn private_reports_acked(&self) -> bool {
+        self.private_reports_acked.load(Ordering::SeqCst)
+    }
+
     /// Records that the session ended.
     ///
     /// The account is unverified from here: new risk stops until a recovery converges again, while
     /// cancels and queries still travel (plan §6.4).
     pub fn note_session_ended(&self, now: UnixNanos) {
+        self.private_reports_acked.store(false, Ordering::SeqCst);
         if let Some(guard) = &self.production {
             guard.invalidate();
         }
@@ -5025,6 +5070,12 @@ impl ExecutionClient for OndoExecutionClient {
         self.core.oms_type
     }
 
+    /// Returns `true` so reconciliation waits for authoritative [`FillReport`]s instead of
+    /// inferring fills from concurrent [`OrderStatusReport`] updates.
+    fn requires_authoritative_fills(&self) -> bool {
+        true
+    }
+
     fn get_account(&self) -> Option<AccountAny> {
         self.core.cache().account_owned(&self.core.account_id)
     }
@@ -5266,11 +5317,13 @@ impl ExecutionClient for OndoExecutionClient {
 
         if let Some(guard) = &self.account.production {
             tokio::time::timeout(guard.entry_remaining(), async {
-                while !guard.snapshot().is_some_and(|snapshot| {
-                    !guard.is_continuous()
-                        || snapshot["native_ready"] == true
-                        || snapshot["reduction_ready"] == true
-                }) {
+                while !self.account.private_reports_acked()
+                    || !guard.snapshot().is_some_and(|snapshot| {
+                        !guard.is_continuous()
+                            || snapshot["native_ready"] == true
+                            || snapshot["reduction_ready"] == true
+                    })
+                {
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
             })
@@ -6960,6 +7013,8 @@ fn is_definitive_refusal(error: &OndoHttpError) -> bool {
         OndoHttpError::RequestRejected { .. }
             | OndoHttpError::AuthRejected { .. }
             | OndoHttpError::NotAuthenticated { .. }
+            | OndoHttpError::WriteNotPermitted { .. }
+            | OndoHttpError::GuardRefused(_)
             | OndoHttpError::Signing(_)
             | OndoHttpError::Environment(_)
     )
@@ -7648,6 +7703,25 @@ mod tests {
         assert!(!is_post_only_refusal(&OndoHttpError::Timeout(
             "no answer".to_string()
         )));
+
+        let guard_refused = OndoHttpError::GuardRefused("rate limit exhausted".to_string());
+        assert!(is_definitive_refusal(&guard_refused));
+        assert_eq!(cancel_rejection(&guard_refused), OndoCancelRejection::Other);
+        assert!(!cancel_rejection(&guard_refused).requires_query());
+        assert!(!crate::http::error::should_retry_ondo_http_error(
+            &guard_refused
+        ));
+
+        let read_only_refused = OndoHttpError::WriteNotPermitted {
+            scope: crate::common::enums::OndoAuthenticationScope::ProductionReadOnly,
+            method: "DELETE",
+        };
+        assert!(is_definitive_refusal(&read_only_refused));
+        assert_eq!(
+            cancel_rejection(&read_only_refused),
+            OndoCancelRejection::Other
+        );
+        assert!(!cancel_rejection(&read_only_refused).requires_query());
     }
 
     #[rstest]

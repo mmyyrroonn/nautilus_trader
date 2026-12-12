@@ -1016,7 +1016,7 @@ impl OndoHttpClient {
         if let Some(guard) = &self.production_guard {
             guard
                 .authorize_delete(target.as_str())
-                .map_err(OndoHttpError::Decode)?;
+                .map_err(OndoHttpError::GuardRefused)?;
         }
         let response = self
             .client

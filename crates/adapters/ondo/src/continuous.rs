@@ -802,6 +802,7 @@ impl ProductionAuthority {
                 .dms_confirmed_deadline
                 .is_none_or(|deadline| now >= deadline)
             || !evidence.dms_verified
+            || !evidence.reports_acked
         {
             return Err(
                 "continuous account, identity, journal or genuine DMS proof is unavailable".into(),
@@ -1144,6 +1145,7 @@ impl ProductionAuthority {
             && evidence.identity_matched
             && evidence.journal_healthy
             && evidence.dms_verified
+            && evidence.reports_acked
             && evidence.unknown == 0
             && state
                 .dms_confirmed_deadline
@@ -1213,6 +1215,7 @@ impl ProductionAuthority {
             && evidence.identity_matched
             && evidence.journal_healthy
             && evidence.dms_verified
+            && evidence.reports_acked
             && evidence
                 .available_margin_usdc
                 .is_some_and(|v| v >= self.minimum_available_margin_usdc())
@@ -1333,6 +1336,7 @@ mod tests {
             identity_matched: true,
             journal_healthy: true,
             dms_verified: true,
+            reports_acked: true,
             reduction_ready: true,
             available_margin_usdc: Some(Decimal::from(1000)),
             funding_accounted_usdc: Some(Decimal::ZERO),

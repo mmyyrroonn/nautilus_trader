@@ -609,6 +609,7 @@ impl PrivateTransportState {
 
             session.on_disconnected();
             self.account.note_session_ended(self.clock());
+            reap_completed_passes(&mut passes);
             self.refresh_run(&session, "the connection ended");
 
             if session.is_failed()
@@ -688,6 +689,7 @@ impl PrivateTransportState {
         // A recovery is a decision to read the account rather than a socket coming up - but a
         // socket coming up is exactly when this process stops being able to vouch for what it
         // holds, so it is also when the read is asked for.
+        self.account.set_private_reports_acked(false);
         self.account.begin_recovery(self.clock());
         self.diagnostics.record(PrivateRecord::Authenticating);
 
@@ -735,6 +737,13 @@ impl PrivateTransportState {
                 _ = state_tick.tick() => {
                     self.refresh_run(session, "the session is running");
                 }
+                Some(result) = passes.join_next(), if !passes.is_empty() => {
+                    if let Err(error) = result
+                        && error.is_panic()
+                    {
+                        log::error!("Ondo private background pass panicked: {error}");
+                    }
+                }
                 _ = reconcile_tick.tick() => self.spawn_reconciliation(passes),
                 _ = metadata_tick.tick() => self.spawn_metadata_refresh(passes),
                 _ = renewal_tick.tick() => {
@@ -758,6 +767,9 @@ impl PrivateTransportState {
 
                     let ts_init = self.clock();
                     let outcome = session.handle_frame(&text, ts_init);
+
+                    self.account
+                        .set_private_reports_acked(session.is_established());
 
                     for event in outcome.events {
                         if matches!(event, PrivateEvent::LoggedIn) {
@@ -1119,6 +1131,8 @@ impl PrivateTransportState {
         let diagnostics = Arc::clone(&self.diagnostics);
         let wake = self.wake.clone();
 
+        reap_completed_passes(passes);
+
         passes.spawn(async move {
             let now = get_atomic_clock_realtime().get_time_ns();
 
@@ -1181,6 +1195,8 @@ impl PrivateTransportState {
         let account = self.account.clone();
         let diagnostics = Arc::clone(&self.diagnostics);
         let wake = self.wake.clone();
+
+        reap_completed_passes(passes);
 
         passes.spawn(async move {
             match account.http_client().get_markets().await {
@@ -1459,6 +1475,17 @@ async fn send_body(client: &WebSocketClient, body: &str) -> Result<(), Transport
         })
 }
 
+/// Drains finished background pass handles so long-running sessions do not leak `JoinSet` entries.
+fn reap_completed_passes(passes: &mut JoinSet<()>) {
+    while let Some(result) = passes.try_join_next() {
+        if let Err(error) = result
+            && error.is_panic()
+        {
+            log::error!("Ondo private background pass panicked: {error}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1524,5 +1551,22 @@ mod tests {
             !stream.is_running(),
             "repeating stop must preserve the completed result"
         );
+    }
+
+    #[tokio::test]
+    async fn test_reap_completed_passes_drains_finished_tasks() {
+        let mut passes = JoinSet::new();
+        for _ in 0..8 {
+            passes.spawn(async {});
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !passes.is_empty() {
+                reap_completed_passes(&mut passes);
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("completed tasks are reaped without accumulating");
+        assert!(passes.is_empty());
     }
 }
