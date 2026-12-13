@@ -37,6 +37,7 @@ ADAPTERS = sorted(p.name for p in ADAPTERS_ROOT.iterdir() if (p / "__init__.py")
 # interactive_brokers broker intentionally omit them.
 VENUE_ADAPTERS = {
     "architect_ax": "AX",
+    "arcus": "ARCUS",
     "betfair": "BETFAIR",
     "binance": "BINANCE",
     "bybit": "BYBIT",
@@ -231,6 +232,7 @@ def test_known_adapter_set_is_complete() -> None:
     expected = {
         "aperiodic",
         "architect_ax",
+        "arcus",
         "betfair",
         "binance",
         "blockchain",
