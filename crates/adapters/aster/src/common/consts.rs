@@ -177,6 +177,12 @@ pub const ASTER_WEIGHT_DEFAULT: u32 = 5;
 /// Aster expires an idle listen key after 60 minutes.
 pub const ASTER_LISTEN_KEY_RENEWAL_SECS: u64 = 30 * 60;
 
+/// Canonical rejection reason attached to immediate crossed-`GTX` post-only expiries.
+///
+/// Contains `"POST_ONLY"` so Nautilus reconciliation classifies the resulting `OrderRejected`
+/// event with `due_post_only = true`.
+pub const ASTER_POST_ONLY_REJECT_REASON: &str = "POST_ONLY_ORDER_WOULD_IMMEDIATELY_MATCH";
+
 /// Returns the Aster Futures HTTP base URL for `environment`.
 #[must_use]
 pub const fn aster_http_base_url(environment: AsterEnvironment) -> &'static str {

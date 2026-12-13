@@ -238,6 +238,21 @@ impl AsterOrderStatus {
             Self::Unknown => OrderStatus::Initialized,
         }
     }
+
+    /// Returns whether this status is terminal (order is no longer resting on the book).
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Filled
+                | Self::Canceled
+                | Self::Rejected
+                | Self::Expired
+                | Self::ExpiredInMatch
+                | Self::NewInsurance
+                | Self::NewAdl
+        )
+    }
 }
 
 /// Aster position side.
