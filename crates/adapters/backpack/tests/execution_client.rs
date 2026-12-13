@@ -25,7 +25,8 @@ use axum::{Json, Router, body::Bytes, extract::Query, http::StatusCode, routing:
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use nautilus_backpack::{
-    common::consts::BACKPACK_VENUE, config::BackpackExecutionClientConfig,
+    common::{consts::BACKPACK_VENUE, credential::BackpackCredential},
+    config::BackpackExecutionClientConfig,
     execution::BackpackExecutionClient,
 };
 use nautilus_common::{
@@ -34,7 +35,7 @@ use nautilus_common::{
     live::runner::replace_exec_event_sender,
     messages::{
         ExecutionEvent,
-        execution::{CancelOrder, ModifyOrder, SubmitOrder},
+        execution::{CancelAllOrders, CancelOrder, ModifyOrder, SubmitOrder},
     },
 };
 use nautilus_core::{UUID4, UnixNanos, string::secret::SecretString};
@@ -51,8 +52,11 @@ use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::mpsc};
 use tokio_tungstenite::{accept_async, tungstenite::Message as TgMessage};
 
+static EXEC_SENDER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn test_execution_client_submit_cancel_modify_denied_and_mass_status() {
+    let _guard = EXEC_SENDER_LOCK.lock().await;
     let seen_fill_queries = Arc::new(Mutex::new(Vec::<HashMap<String, String>>::new()));
     let seen_fill_queries_srv = Arc::clone(&seen_fill_queries);
     let app = Router::new()
@@ -631,6 +635,404 @@ async fn test_execution_client_submit_cancel_modify_denied_and_mass_status() {
             .is_err()
     );
     assert!(rx.try_recv().is_err());
+
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_nonblocking_collateral_worker_ws_post_only_and_concurrent_side_cancel_all() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _guard = EXEC_SENDER_LOCK.lock().await;
+    let collateral_calls = Arc::new(AtomicUsize::new(0));
+    let collateral_calls_srv = Arc::clone(&collateral_calls);
+    let cancel_in_flight = Arc::new(AtomicUsize::new(0));
+    let max_cancel_concurrency = Arc::new(AtomicUsize::new(0));
+    let cancel_in_flight_srv = Arc::clone(&cancel_in_flight);
+    let max_cancel_concurrency_srv = Arc::clone(&max_cancel_concurrency);
+    let cancelled_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cancelled_ids_srv = Arc::clone(&cancelled_ids);
+
+    let app = Router::new()
+        .route(
+            "/api/v1/markets",
+            get(|| async {
+                Json(json!([{
+                    "baseSymbol": "SOL",
+                    "quoteSymbol": "USDC",
+                    "symbol": "SOL_USDC_PERP",
+                    "marketType": "PERP",
+                    "orderBookState": "Open",
+                    "visible": true,
+                    "fundingInterval": 3_600_000,
+                    "filters": {
+                        "price": {"minPrice": "0.01", "maxPrice": "10000", "tickSize": "0.01"},
+                        "quantity": {"minQuantity": "0.01", "maxQuantity": null, "stepSize": "0.01"}
+                    }
+                }]))
+            }),
+        )
+        .route(
+            "/api/v1/orders",
+            get(|| async {
+                Json(json!([
+                    {
+                        "id": "bp-buy-1",
+                        "clientId": 101,
+                        "createdAt": 1_790_915_500_000_i64,
+                        "executedQuantity": "0",
+                        "executedQuoteQuantity": "0",
+                        "orderType": "Limit",
+                        "postOnly": true,
+                        "price": "50.00",
+                        "quantity": "0.10",
+                        "reduceOnly": false,
+                        "side": "Bid",
+                        "status": "New",
+                        "symbol": "SOL_USDC_PERP",
+                        "timeInForce": "GTC"
+                    },
+                    {
+                        "id": "bp-buy-2",
+                        "clientId": 102,
+                        "createdAt": 1_790_915_500_000_i64,
+                        "executedQuantity": "0",
+                        "executedQuoteQuantity": "0",
+                        "orderType": "Limit",
+                        "postOnly": true,
+                        "price": "49.50",
+                        "quantity": "0.10",
+                        "reduceOnly": false,
+                        "side": "Bid",
+                        "status": "New",
+                        "symbol": "SOL_USDC_PERP",
+                        "timeInForce": "GTC"
+                    },
+                    {
+                        "id": "bp-sell-keep",
+                        "clientId": 103,
+                        "createdAt": 1_790_915_500_000_i64,
+                        "executedQuantity": "0",
+                        "executedQuoteQuantity": "0",
+                        "orderType": "Limit",
+                        "postOnly": true,
+                        "price": "70.00",
+                        "quantity": "0.10",
+                        "reduceOnly": false,
+                        "side": "Ask",
+                        "status": "New",
+                        "symbol": "SOL_USDC_PERP",
+                        "timeInForce": "GTC"
+                    }
+                ]))
+            }),
+        )
+        .route("/wapi/v1/history/fills", get(|| async { Json(json!([])) }))
+        .route(
+            "/api/v1/capital/collateral",
+            get(move || {
+                let calls = Arc::clone(&collateral_calls_srv);
+                async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    if n >= 1 {
+                        // Delay post-connect collateral refresh to prove private WS orderUpdate is not blocked.
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                    let eq = format!("{}.00", 500 + n);
+                    Json(json!({
+                        "assetsValue": eq,
+                        "borrowLiability": "0",
+                        "collateral": [],
+                        "imf": "0.05",
+                        "unsettledEquity": "0",
+                        "liabilitiesValue": "0",
+                        "marginFraction": "0.50",
+                        "mmf": "0.025",
+                        "netEquity": eq,
+                        "netEquityAvailable": eq,
+                        "netEquityLocked": "0",
+                        "netExposureFutures": "0",
+                        "pnlUnrealized": "0"
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/api/v1/order",
+            axum::routing::delete(move |body: Bytes| {
+                let in_flight = Arc::clone(&cancel_in_flight_srv);
+                let max_conc = Arc::clone(&max_cancel_concurrency_srv);
+                let ids = Arc::clone(&cancelled_ids_srv);
+                async move {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_conc.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    let oid = v["orderId"].as_str().unwrap().to_string();
+                    ids.lock().unwrap().push(oid.clone());
+                    Json(json!({
+                        "id": oid,
+                        "clientId": 101,
+                        "createdAt": 1_790_915_500_000_i64,
+                        "executedQuantity": "0",
+                        "executedQuoteQuantity": "0",
+                        "orderType": "Limit",
+                        "postOnly": true,
+                        "price": "50.00",
+                        "quantity": "0.10",
+                        "reduceOnly": false,
+                        "side": "Bid",
+                        "status": "Cancelled",
+                        "symbol": v["symbol"],
+                        "timeInForce": "GTC"
+                    }))
+                }
+            }),
+        );
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(http_listener, app).await.unwrap();
+    });
+
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    let ws_sub_count = Arc::new(AtomicUsize::new(0));
+    let ws_sub_count_srv = Arc::clone(&ws_sub_count);
+    let (drop_ws_tx, drop_ws_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        // First connection: send burst of 3 balanceUpdates + external postOnly orderAccepted, then close on trigger.
+        let (stream, _) = ws_listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        if let Some(Ok(TgMessage::Text(txt))) = ws.next().await {
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            ws_sub_count_srv.fetch_add(1, Ordering::SeqCst);
+            let ack = json!({"id": v["id"], "error": null});
+            let _ = ws.send(TgMessage::Text(ack.to_string().into())).await;
+
+            for idx in 0..3_u64 {
+                let bal = json!({
+                    "stream": "account.balanceUpdate",
+                    "data": {
+                        "e": "balanceUpdate",
+                        "E": 1_797_158_483_000_000_u64 + idx,
+                        "T": 1_797_158_483_000_000_u64 + idx,
+                        "a": "USDC",
+                        "A": "500.00",
+                        "L": "0",
+                        "S": "0"
+                    }
+                });
+                let _ = ws.send(TgMessage::Text(bal.to_string().into())).await;
+            }
+            let ext_order = json!({
+                "stream": "account.orderUpdate",
+                "data": {
+                    "e": "orderAccepted",
+                    "E": 1_797_158_483_000_010_u64,
+                    "T": 1_797_158_483_000_010_u64,
+                    "s": "SOL_USDC_PERP",
+                    "S": "Bid",
+                    "o": "Limit",
+                    "f": "GTC",
+                    "q": "0.11",
+                    "p": "46.00",
+                    "r": false,
+                    "X": "New",
+                    "i": "87292372541",
+                    "z": "0",
+                    "Z": "0",
+                    "y": true
+                }
+            });
+            let _ = ws.send(TgMessage::Text(ext_order.to_string().into())).await;
+        }
+        let _ = drop_ws_rx.await;
+        let _ = ws.close(None).await;
+        drop(ws);
+
+        // Subsequent connections after reconnect or reset(): ACK fresh re-subscribe and push a
+        // fresh balanceUpdate on post-reset connections (>= 3) so the test proves the new WS
+        // session and collateral worker are live.
+        while let Ok((next_stream, _)) = ws_listener.accept().await {
+            let sub_counter = Arc::clone(&ws_sub_count_srv);
+            tokio::spawn(async move {
+                if let Ok(mut next_ws) = accept_async(next_stream).await {
+                    while let Some(Ok(TgMessage::Text(txt))) = next_ws.next().await {
+                        let v: Value = serde_json::from_str(&txt).unwrap();
+                        let sub_num = sub_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                        let ack = json!({"id": v["id"], "error": null});
+                        let _ = next_ws.send(TgMessage::Text(ack.to_string().into())).await;
+                        if sub_num >= 3 {
+                            let bal = json!({
+                                "stream": "account.balanceUpdate",
+                                "data": {
+                                    "e": "balanceUpdate",
+                                    "E": 1_797_158_484_000_000_u64 + sub_num as u64,
+                                    "T": 1_797_158_484_000_000_u64 + sub_num as u64,
+                                    "a": "USDC",
+                                    "A": "500.00",
+                                    "L": "0",
+                                    "S": "0"
+                                }
+                            });
+                            let _ = next_ws.send(TgMessage::Text(bal.to_string().into())).await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    replace_exec_event_sender(tx);
+
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let core = ExecutionClientCore::new(
+        TraderId::from("TRADER-001"),
+        ClientId::from("BACKPACK"),
+        *BACKPACK_VENUE,
+        OmsType::Netting,
+        AccountId::from("BACKPACK-001"),
+        AccountType::Margin,
+        None,
+        cache,
+    );
+
+    let seed = STANDARD.encode([44_u8; 32]);
+    let api_key = BackpackCredential::new(None, &seed)
+        .unwrap()
+        .verifying_key()
+        .to_string();
+    let config = BackpackExecutionClientConfig::builder()
+        .account_id(AccountId::from("BACKPACK-001"))
+        .api_key(SecretString::from(api_key))
+        .api_secret(SecretString::from(seed))
+        .base_url_http(format!("http://{http_addr}"))
+        .base_url_ws(format!("ws://{ws_addr}"))
+        .transport_backend(TransportBackend::Tungstenite)
+        .build();
+
+    let mut client = BackpackExecutionClient::new(core, config).unwrap();
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    // 1. Initial AccountState from connect().
+    let initial_acct = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(initial_acct, ExecutionEvent::Account(_)));
+
+    // 2. External WS orderAccepted MUST arrive BEFORE the 120ms-delayed collateral refresh (no HOL blocking)
+    // and MUST preserve `post_only = true`.
+    let next_ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match next_ev {
+        ExecutionEvent::Report(report) => {
+            let nautilus_common::messages::ExecutionReport::Order(ord_rep) = report else {
+                panic!("expected OrderStatusReport, got {report:?}");
+            };
+            assert_eq!(ord_rep.venue_order_id.as_str(), "87292372541");
+            assert!(ord_rep.post_only);
+        }
+        other => panic!(
+            "expected non-blocked WS OrderStatusReport before delayed AccountState, got {other:?}"
+        ),
+    }
+
+    // 3. Delayed coalesced AccountState arrives afterwards (3 balanceUpdates coalesce to <= 2 refreshes).
+    let refreshed_acct = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(refreshed_acct, ExecutionEvent::Account(_)));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        collateral_calls.load(Ordering::SeqCst) <= 3,
+        "burst of 3 balanceUpdates must coalesce instead of spawning 3 concurrent fetches"
+    );
+
+    // 4. Side-filtered cancel_all_orders(Buy) cancels both BUY orders concurrently and skips SELL.
+    client
+        .cancel_all_orders(CancelAllOrders::new(
+            TraderId::from("TRADER-001"),
+            Some(ClientId::from("BACKPACK")),
+            StrategyId::from("STRAT-001"),
+            InstrumentId::from("SOL_USDC_PERP.BACKPACK"),
+            Some(OrderSide::Buy),
+            UUID4::new(),
+            UnixNanos::from(50),
+            None,
+            None,
+        ))
+        .unwrap();
+
+    let mut canceled_reports = 0_usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while canceled_reports < 2 && tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ExecutionEvent::Report(_))) =
+            tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+        {
+            canceled_reports += 1;
+        }
+    }
+    assert_eq!(canceled_reports, 2);
+    assert!(
+        max_cancel_concurrency.load(Ordering::SeqCst) >= 2,
+        "expected side-filtered cancel_all_orders to execute matching cancels concurrently"
+    );
+    let mut ids = cancelled_ids.lock().unwrap().clone();
+    ids.sort();
+    assert_eq!(ids, vec!["bp-buy-1".to_string(), "bp-buy-2".to_string()]);
+
+    // 5. Private WS reconnect must trigger a fresh collateral refresh through the worker.
+    while rx.try_recv().is_ok() {}
+    let calls_before_reconnect = collateral_calls.load(Ordering::SeqCst);
+    let _ = drop_ws_tx.send(());
+    let mut saw_reconnect_acct = false;
+    let rc_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < rc_deadline {
+        if let Ok(Some(ExecutionEvent::Account(_))) =
+            tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+        {
+            saw_reconnect_acct = true;
+            break;
+        }
+    }
+    assert!(
+        saw_reconnect_acct && collateral_calls.load(Ordering::SeqCst) > calls_before_reconnect,
+        "expected private WS reconnect to trigger a fresh collateral AccountState refresh"
+    );
+
+    // 6. reset() must initiate task + WS shutdown cleanly so a subsequent connect() opens a fresh
+    // WebSocket subscription and spawns a live collateral worker that processes balanceUpdate.
+    while rx.try_recv().is_ok() {}
+    let subs_before_reset = ws_sub_count.load(Ordering::SeqCst);
+    let calls_before_reset = collateral_calls.load(Ordering::SeqCst);
+    client.reset().unwrap();
+    client.connect().await.unwrap();
+    assert!(
+        ws_sub_count.load(Ordering::SeqCst) > subs_before_reset,
+        "expected fresh WS subscription after reset() + connect()"
+    );
+    let mut post_reset_accts = 0_usize;
+    let post_reset_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while post_reset_accts < 2 && tokio::time::Instant::now() < post_reset_deadline {
+        if let Ok(Some(ExecutionEvent::Account(_))) =
+            tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+        {
+            post_reset_accts += 1;
+        }
+    }
+    assert!(
+        post_reset_accts >= 2 && collateral_calls.load(Ordering::SeqCst) >= calls_before_reset + 2,
+        "expected initial AccountState plus fresh collateral worker AccountState after reset()"
+    );
 
     client.disconnect().await.unwrap();
 }

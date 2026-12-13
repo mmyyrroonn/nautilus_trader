@@ -16,6 +16,7 @@
 //! Unified live execution client for Backpack Exchange USDC perpetual futures.
 
 use std::{
+    collections::VecDeque,
     sync::{
         Arc,
         atomic::{AtomicI64, Ordering},
@@ -25,13 +26,17 @@ use std::{
 
 use ahash::{AHashMap, AHashSet};
 use async_trait::async_trait;
+use futures_util::stream::{self, StreamExt};
 use nautilus_common::{
     clients::ExecutionClient,
     live::runner::{get_exec_event_sender, try_get_exec_event_sender},
-    messages::execution::{
-        BatchCancelOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
-        GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
-        ModifyOrder, QueryAccount, QueryOrder, SubmitOrder,
+    messages::{
+        ExecutionReport,
+        execution::{
+            BatchCancelOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
+            GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
+            ModifyOrder, QueryAccount, QueryOrder, SubmitOrder,
+        },
     },
 };
 use nautilus_core::{
@@ -97,6 +102,12 @@ const RECONNECT_RECONCILE_OVERLAP_MS: i64 = 5 * 60 * 1_000;
 /// Maximum clock skew tolerance (5s) when validating historical candidates against submission time.
 const CLIENT_ID_TIME_SKEW_NS: u64 = 5_000_000_000;
 
+/// Bounded concurrency for side-filtered `cancel_all_orders` individual cancel fan-out.
+const SIDE_FILTERED_CANCEL_CONCURRENCY: usize = 4;
+
+/// Maximum number of unregistered external orders retained for pre-registration fill reconciliation.
+const MAX_PENDING_EXTERNAL_FILL_ORDERS: usize = 2_048;
+
 /// In-memory lifecycle state for one locally submitted or externally registered order.
 #[derive(Clone, Debug)]
 struct TrackedOrder {
@@ -119,6 +130,8 @@ struct OrderTracking {
     numeric_to_client_order_id: AHashMap<u32, (InstrumentId, ClientOrderId)>,
     venue_to_client_order_id: AHashMap<VenueOrderId, ClientOrderId>,
     seen_fills: AHashSet<(AccountId, InstrumentId, TradeId)>,
+    external_fills_by_venue_id: AHashMap<VenueOrderId, Vec<(TradeId, Decimal)>>,
+    external_fill_order_fifo: VecDeque<VenueOrderId>,
 }
 
 impl Default for OrderTracking {
@@ -130,6 +143,8 @@ impl Default for OrderTracking {
             numeric_to_client_order_id: AHashMap::new(),
             venue_to_client_order_id: AHashMap::new(),
             seen_fills: AHashSet::new(),
+            external_fills_by_venue_id: AHashMap::new(),
+            external_fill_order_fifo: VecDeque::new(),
         }
     }
 }
@@ -172,12 +187,24 @@ impl OrderTracking {
                         self.numeric_to_client_order_id
                             .insert(cid, (order.instrument_id(), client_order_id));
                     }
+                    let mut cached_tids = AHashSet::new();
                     for tid in order.trade_ids() {
+                        cached_tids.insert(*tid);
                         self.seen_fills
                             .insert((account_id, order.instrument_id(), *tid));
                     }
                     let submitted_at = order_created_at_ns(raw).unwrap_or_else(|| order.ts_init());
-                    let delivered_filled_qty = order.filled_qty().as_decimal();
+                    let mut delivered_filled_qty = order.filled_qty().as_decimal();
+                    if let Some(ext_fills) = self.external_fills_by_venue_id.remove(&vid) {
+                        if self.external_fills_by_venue_id.is_empty() {
+                            self.external_fill_order_fifo.clear();
+                        }
+                        for (tid, qty) in ext_fills {
+                            if cached_tids.insert(tid) {
+                                delivered_filled_qty += qty;
+                            }
+                        }
+                    }
                     self.by_client_order_id.insert(
                         client_order_id,
                         TrackedOrder {
@@ -211,16 +238,39 @@ impl OrderTracking {
     ) {
         self.venue_to_client_order_id
             .insert(venue_order_id, client_order_id);
+        let prior_ext_fills = self
+            .external_fills_by_venue_id
+            .remove(&venue_order_id)
+            .unwrap_or_default();
+        if self.external_fills_by_venue_id.is_empty() {
+            self.external_fill_order_fifo.clear();
+        }
         if let Some(existing) = self.by_client_order_id.get_mut(&client_order_id) {
             existing.venue_order_id = Some(venue_order_id);
+            if !prior_ext_fills.is_empty() {
+                let mut known_tids: AHashSet<TradeId> =
+                    existing.order.trade_ids().into_iter().copied().collect();
+                for (tid, qty) in prior_ext_fills {
+                    if known_tids.insert(tid) {
+                        existing.delivered_filled_qty += qty;
+                    }
+                }
+            }
             return;
         }
         if let Some(order) = order {
+            let mut cached_tids = AHashSet::new();
             for tid in order.trade_ids() {
+                cached_tids.insert(*tid);
                 self.seen_fills
                     .insert((account_id, order.instrument_id(), *tid));
             }
-            let delivered = order.filled_qty().as_decimal();
+            let mut delivered = order.filled_qty().as_decimal();
+            for (tid, qty) in prior_ext_fills {
+                if cached_tids.insert(tid) {
+                    delivered += qty;
+                }
+            }
             let terminal = order.is_closed();
             self.by_client_order_id.insert(
                 client_order_id,
@@ -464,6 +514,79 @@ impl OrderTracking {
         }
         true
     }
+
+    fn has_seen_fill(
+        &self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        trade_id: TradeId,
+    ) -> bool {
+        self.seen_fills
+            .contains(&(account_id, instrument_id, trade_id))
+    }
+
+    /// Advances a tracked order's `delivered_filled_qty` to at least the sum of unique venue fills
+    /// already recorded in `seen_fills` (for example, external fills dispatched before registration
+    /// whose pending-order entry was evicted under FIFO cap) without re-emitting any fill.
+    fn sync_delivered_qty_from_seen_fills(
+        &mut self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        client_order_id: ClientOrderId,
+        venue_fills: &[(TradeId, Decimal)],
+    ) {
+        let mut unique_tids = AHashSet::new();
+        let mut confirmed_qty = Decimal::ZERO;
+        for &(tid, qty) in venue_fills {
+            if unique_tids.insert(tid)
+                && self.seen_fills.contains(&(account_id, instrument_id, tid))
+            {
+                confirmed_qty += qty;
+            }
+        }
+        if let Some(tracked) = self.by_client_order_id.get_mut(&client_order_id)
+            && confirmed_qty > tracked.delivered_filled_qty
+        {
+            tracked.delivered_filled_qty = confirmed_qty;
+        }
+    }
+
+    /// Atomically claims an external fill prior to `register_external_order` and preserves its
+    /// per-trade quantity by `venue_order_id` (bounded FIFO) so subsequent registration merges
+    /// non-overlapping fills accurately without unbounded memory growth.
+    fn claim_external_fill(
+        &mut self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        venue_order_id: VenueOrderId,
+        trade_id: TradeId,
+        fill_qty: Decimal,
+    ) -> bool {
+        if !self
+            .seen_fills
+            .insert((account_id, instrument_id, trade_id))
+        {
+            return false;
+        }
+        if let Some(fills) = self.external_fills_by_venue_id.get_mut(&venue_order_id) {
+            fills.push((trade_id, fill_qty));
+        } else {
+            if self.external_fill_order_fifo.len() >= MAX_PENDING_EXTERNAL_FILL_ORDERS * 2 {
+                self.external_fill_order_fifo
+                    .retain(|id| self.external_fills_by_venue_id.contains_key(id));
+            }
+            while self.external_fills_by_venue_id.len() >= MAX_PENDING_EXTERNAL_FILL_ORDERS {
+                let Some(oldest) = self.external_fill_order_fifo.pop_front() else {
+                    break;
+                };
+                self.external_fills_by_venue_id.remove(&oldest);
+            }
+            self.external_fills_by_venue_id
+                .insert(venue_order_id, vec![(trade_id, fill_qty)]);
+            self.external_fill_order_fifo.push_back(venue_order_id);
+        }
+        true
+    }
 }
 
 /// Live execution client for Backpack Exchange USDC perpetual futures.
@@ -479,6 +602,7 @@ pub struct BackpackExecutionClient {
     cancellation_token: CancellationToken,
     tracking: Arc<Mutex<OrderTracking>>,
     last_fill_reconcile_ms: Arc<AtomicI64>,
+    collateral_refresh_tx: Option<mpsc::Sender<()>>,
 }
 
 impl BackpackExecutionClient {
@@ -550,6 +674,7 @@ impl BackpackExecutionClient {
             cancellation_token,
             tracking: Arc::new(Mutex::new(OrderTracking::new_time_seeded())),
             last_fill_reconcile_ms: Arc::new(AtomicI64::new(now_ms)),
+            collateral_refresh_tx: None,
         })
     }
 
@@ -595,9 +720,64 @@ impl BackpackExecutionClient {
         None
     }
 
+    fn spawn_collateral_refresh_worker(&mut self) -> anyhow::Result<mpsc::Sender<()>> {
+        let (tx, mut rx) = mpsc::channel::<()>(1);
+        let http = self.http_client.clone();
+        let emitter = self.emitter.clone();
+        let clock = self.clock;
+        let cancel = self.cancellation_token.clone();
+
+        self.try_spawn_task(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    item = rx.recv() => {
+                        if item.is_none() {
+                            break;
+                        }
+                    }
+                }
+
+                let fetch = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    res = http.raw().get_collateral() => res,
+                };
+                if cancel.is_cancelled() {
+                    break;
+                }
+
+                match fetch {
+                    Ok(collateral) => match parse_collateral_account_state(&collateral) {
+                        Ok((balances, margins)) => {
+                            emitter.emit_account_state(
+                                balances,
+                                margins,
+                                true,
+                                clock.get_time_ns(),
+                                None,
+                            );
+                        }
+                        Err(e) => {
+                            log::warn!("Backpack collateral parse failed: {e}");
+                        }
+                    },
+                    Err(e) => {
+                        log::warn!("Backpack collateral refresh failed: {e}");
+                    }
+                }
+            }
+        })?;
+
+        self.collateral_refresh_tx = Some(tx.clone());
+        Ok(tx)
+    }
+
     fn spawn_private_ws_consumer(
         &self,
         mut rx: mpsc::UnboundedReceiver<BackpackWsMessage>,
+        collateral_tx: mpsc::Sender<()>,
     ) -> anyhow::Result<()> {
         let emitter = self.emitter.clone();
         let http = self.http_client.clone();
@@ -632,6 +812,8 @@ impl BackpackExecutionClient {
                             clock,
                         )
                         .await;
+                        // Refresh cross-margin collateral in case balanceUpdate was missed while disconnected.
+                        let _ = collateral_tx.try_send(());
                     }
                     BackpackWsMessage::OrderUpdate(update) => {
                         handle_ws_order_update(
@@ -644,25 +826,9 @@ impl BackpackExecutionClient {
                         );
                     }
                     BackpackWsMessage::BalanceUpdate { .. } => {
-                        // Refresh cross-margin collateral rather than substituting spot wallet balances.
-                        match http.raw().get_collateral().await {
-                            Ok(collateral) => {
-                                if let Ok((balances, margins)) =
-                                    parse_collateral_account_state(&collateral)
-                                {
-                                    emitter.emit_account_state(
-                                        balances,
-                                        margins,
-                                        true,
-                                        clock.get_time_ns(),
-                                        None,
-                                    );
-                                }
-                            }
-                            Err(e) => {
-                                log::warn!("Backpack collateral refresh after balanceUpdate failed: {e}");
-                            }
-                        }
+                        // Coalesce cross-margin collateral refreshes off the private WS loop so
+                        // REST latency never head-of-line blocks orderUpdate/orderFill dispatch.
+                        let _ = collateral_tx.try_send(());
                     }
                     BackpackWsMessage::PositionUpdate { update, ts_event } => {
                         log::debug!(
@@ -728,6 +894,7 @@ fn build_ws_order_status_report(
     if update.z > Decimal::ZERO {
         report.avg_px = Some(update.Z / update.z);
     }
+    report.post_only = update.y.unwrap_or(false);
     report.reduce_only = update.r;
     report.cancel_reason = update.R.clone();
     Some(report)
@@ -756,16 +923,20 @@ fn handle_ws_order_update(
     let ts_init = clock.get_time_ns();
     let ts_event = micros_to_unix_nanos(update.T).unwrap_or(ts_init);
 
-    let client_order_id = tracking.lock().resolve_client_order_id(
+    // Hold the tracking mutex across ownership resolution, fill/state claiming, and non-blocking
+    // unbounded channel emission so concurrent `register_external_order` / REST reconciliation
+    // cannot interleave between checking ownership and recording an external fill.
+    let mut guard = tracking.lock();
+    let client_order_id = guard.resolve_client_order_id(
         Some(venue_order_id),
         update.c,
         instrument_id,
         Some(ts_event),
     );
+    let is_tracked =
+        client_order_id.is_some_and(|coid| guard.by_client_order_id.contains_key(&coid));
 
-    let tracked_order = client_order_id.and_then(|coid| tracking.lock().get_tracked(&coid));
-
-    let (Some(coid), Some(_)) = (client_order_id, tracked_order) else {
+    let Some(coid) = client_order_id.filter(|_| is_tracked) else {
         // External or cache-only order: forward authoritative fill or status report.
         if update.e == "orderFill"
             && let (Some(trade_num), Some(last_qty_dec), Some(last_px_dec), Some(is_maker)) =
@@ -775,9 +946,7 @@ fn handle_ws_order_update(
                 quantity_from_decimal(last_qty_dec, instrument.size_precision()),
                 price_from_decimal(last_px_dec, instrument.price_precision()),
             )
-            && tracking
-                .lock()
-                .claim_fill(account_id, instrument_id, trade_id, None, last_qty_dec)
+            && !guard.has_seen_fill(account_id, instrument_id, trade_id)
         {
             let fee_currency = update
                 .N
@@ -806,7 +975,22 @@ fn handle_ws_order_update(
                 ts_init,
                 None,
             );
-            emitter.send_fill_report(report);
+            match emitter.try_send_execution_report(ExecutionReport::Fill(Box::new(report))) {
+                Ok(()) => {
+                    guard.claim_external_fill(
+                        account_id,
+                        instrument_id,
+                        venue_order_id,
+                        trade_id,
+                        last_qty_dec,
+                    );
+                }
+                Err(e) => {
+                    log::warn!(
+                        "Failed to dispatch Backpack external FillReport (venue_order_id={venue_order_id}, trade_id={trade_id}); leaving fill unclaimed for recovery: {e}"
+                    );
+                }
+            }
         } else if matches!(
             update.e.as_str(),
             "orderAccepted" | "orderCancelled" | "orderExpired" | "orderModified"
@@ -826,7 +1010,6 @@ fn handle_ws_order_update(
 
     match update.e.as_str() {
         "orderAccepted" => {
-            let mut guard = tracking.lock();
             if let Some(order) = guard.mark_accepted(coid, venue_order_id) {
                 emitter.emit_order_accepted(&order, venue_order_id, ts_event);
             }
@@ -863,9 +1046,6 @@ fn handle_ws_order_update(
                 LiquiditySide::Taker
             };
 
-            // Serialize Accepted -> Filled -> deferred terminal emission under the tracking mutex
-            // (unbounded non-blocking sends) so concurrent REST/WS events cannot reorder.
-            let mut guard = tracking.lock();
             if let Some(order) = guard.mark_accepted(coid, venue_order_id) {
                 emitter.emit_order_accepted(&order, venue_order_id, ts_event);
             }
@@ -916,7 +1096,6 @@ fn handle_ws_order_update(
             }
         }
         "orderCancelled" => {
-            let mut guard = tracking.lock();
             if guard.delivered_filled_qty(&coid) >= update.z {
                 if let Some((order, needs_accept)) = guard.mark_terminal(coid, Some(venue_order_id))
                 {
@@ -932,7 +1111,6 @@ fn handle_ws_order_update(
                     update.z,
                     ts_event,
                 );
-                drop(guard);
                 if let Some(report) = build_ws_order_status_report(
                     update,
                     account_id,
@@ -947,7 +1125,6 @@ fn handle_ws_order_update(
             }
         }
         "orderExpired" => {
-            let mut guard = tracking.lock();
             if guard.delivered_filled_qty(&coid) >= update.z {
                 if let Some((order, needs_accept)) = guard.mark_terminal(coid, Some(venue_order_id))
                 {
@@ -958,7 +1135,6 @@ fn handle_ws_order_update(
                 }
             } else {
                 guard.set_pending_terminal(coid, BackpackOrderStatus::Expired, update.z, ts_event);
-                drop(guard);
                 if let Some(report) = build_ws_order_status_report(
                     update,
                     account_id,
@@ -973,7 +1149,7 @@ fn handle_ws_order_update(
             }
         }
         "orderModified" => {
-            if let Some(tracked) = tracking.lock().get_tracked(&coid) {
+            if let Some(tracked) = guard.get_tracked(&coid) {
                 let qty = update
                     .q
                     .and_then(|q| quantity_from_decimal(q, instrument.size_precision()).ok())
@@ -1136,6 +1312,7 @@ async fn reconcile_rest_order_state(
             .await
         {
             Ok((fills, _)) => {
+                let mut venue_fills = Vec::new();
                 // Venue returns descending order; replay chronologically.
                 for fill in fills.into_iter().rev().filter(|f| f.order_id == raw.id) {
                     let Some(raw_tid) = fill.trade_id else {
@@ -1144,6 +1321,7 @@ async fn reconcile_rest_order_state(
                     let Ok(trade_id) = TradeId::new_checked(raw_tid.to_string()) else {
                         continue;
                     };
+                    venue_fills.push((trade_id, fill.quantity));
                     let Ok(last_qty) = quantity_from_decimal(fill.quantity, inst.size_precision())
                     else {
                         continue;
@@ -1180,6 +1358,33 @@ async fn reconcile_rest_order_state(
                             fill_ts,
                         );
                     }
+                    if let Some((term_order, term_status, term_ts, needs_accept)) =
+                        guard.take_ready_pending_terminal(coid, Some(vid))
+                    {
+                        if needs_accept {
+                            emitter.emit_order_accepted(&term_order, vid, ts_accept);
+                        }
+                        match term_status {
+                            BackpackOrderStatus::Cancelled => {
+                                emitter.emit_order_canceled(&term_order, Some(vid), term_ts);
+                            }
+                            BackpackOrderStatus::Expired => {
+                                emitter.emit_order_expired(&term_order, Some(vid), term_ts);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                // Reconcile delivered_filled_qty against already-seen fills (e.g. external fills
+                // evicted from pending tracking before registration) without re-emitting any fill.
+                if !venue_fills.is_empty() {
+                    let mut guard = tracking.lock();
+                    guard.sync_delivered_qty_from_seen_fills(
+                        account_id,
+                        inst.id(),
+                        coid,
+                        &venue_fills,
+                    );
                     if let Some((term_order, term_status, term_ts, needs_accept)) =
                         guard.take_ready_pending_terminal(coid, Some(vid))
                     {
@@ -1326,9 +1531,17 @@ async fn reconcile_after_reconnect(
             }
             continue;
         }
-        if let Ok(Some(raw)) = lookup_order_on_venue(http, &symbol, None, Some(&tracked)).await {
-            reconcile_rest_order_state(&raw, coid, http, emitter, tracking, account_id, clock)
-                .await;
+        match lookup_order_on_venue(http, &symbol, None, Some(&tracked)).await {
+            Ok(Some(raw)) => {
+                reconcile_rest_order_state(&raw, coid, http, emitter, tracking, account_id, clock)
+                    .await;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!(
+                    "Backpack post-reconnect unbound order lookup failed for {coid} ({symbol}): {e}"
+                );
+            }
         }
     }
 
@@ -1433,8 +1646,13 @@ async fn reconcile_after_reconnect(
                             _ => {}
                         }
                     }
-                } else if guard.claim_fill(account_id, instrument_id, trade_id, None, fill.quantity)
-                {
+                } else if guard.claim_external_fill(
+                    account_id,
+                    instrument_id,
+                    vid,
+                    trade_id,
+                    fill.quantity,
+                ) {
                     // Forward authoritative external fills that occurred during disconnect.
                     let report = FillReport::new(
                         account_id,
@@ -1505,10 +1723,17 @@ async fn reconcile_after_reconnect(
             continue;
         }
 
-        if let Ok(Some(raw)) = lookup_order_on_venue(http, &symbol, Some(vid), Some(&tracked)).await
-        {
-            reconcile_rest_order_state(&raw, coid, http, emitter, tracking, account_id, clock)
-                .await;
+        match lookup_order_on_venue(http, &symbol, Some(vid), Some(&tracked)).await {
+            Ok(Some(raw)) => {
+                reconcile_rest_order_state(&raw, coid, http, emitter, tracking, account_id, clock)
+                    .await;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!(
+                    "Backpack post-reconnect order lookup failed for {coid} (venue_id={vid}): {e}"
+                );
+            }
         }
     }
 }
@@ -1676,6 +1901,7 @@ impl ExecutionClient for BackpackExecutionClient {
             return Ok(());
         }
         self.tasks.begin_shutdown();
+        self.collateral_refresh_tx = None;
         self.ws_client.request_shutdown();
         self.core.set_stopped();
         self.core.set_disconnected();
@@ -1684,6 +1910,9 @@ impl ExecutionClient for BackpackExecutionClient {
     }
 
     fn reset(&mut self) -> anyhow::Result<()> {
+        self.tasks.begin_shutdown();
+        self.collateral_refresh_tx = None;
+        self.ws_client.request_shutdown();
         *self.tracking.lock() = OrderTracking::new_time_seeded();
         self.core.set_disconnected();
         Ok(())
@@ -1691,6 +1920,7 @@ impl ExecutionClient for BackpackExecutionClient {
 
     fn dispose(&mut self) -> anyhow::Result<()> {
         self.tasks.abort();
+        self.collateral_refresh_tx = None;
         self.ws_client.request_shutdown();
         self.core.set_disconnected();
         Ok(())
@@ -1757,7 +1987,8 @@ impl ExecutionClient for BackpackExecutionClient {
         }
 
         if let Some(rx) = self.ws_client.take_receiver() {
-            self.spawn_private_ws_consumer(rx)?;
+            let collateral_tx = self.spawn_collateral_refresh_worker()?;
+            self.spawn_private_ws_consumer(rx, collateral_tx)?;
         }
 
         self.last_fill_reconcile_ms
@@ -1777,6 +2008,7 @@ impl ExecutionClient for BackpackExecutionClient {
             return Ok(());
         }
         self.tasks.begin_shutdown();
+        self.collateral_refresh_tx = None;
         self.ws_client.disconnect().await;
         if let Err(e) = self
             .tasks
@@ -2033,33 +2265,43 @@ impl ExecutionClient for BackpackExecutionClient {
                 // Backpack DELETE /api/v1/orders cannot filter by side; cancel matching orders individually.
                 match http.raw().get_open_orders(Some(&symbol)).await {
                     Ok(open) => {
-                        for ord in open
+                        let matching: Vec<_> = open
                             .into_iter()
                             .filter(|o| o.side.to_nautilus() == target_side)
-                        {
-                            let target = BackpackOrderTargetParams::by_order_id(&symbol, &ord.id);
-                            match http.raw().cancel_order(&target).await {
-                                Ok(BackpackCancelOutcome::Cancelled(cancelled)) => {
-                                    reconcile_cancelled_order(
-                                        &cancelled,
-                                        cmd.instrument_id,
-                                        &http,
-                                        &tracking,
-                                        &emitter,
-                                        account_id,
-                                        clock,
-                                    )
-                                    .await;
+                            .collect();
+                        stream::iter(matching)
+                            .for_each_concurrent(SIDE_FILTERED_CANCEL_CONCURRENCY, |ord| {
+                                let symbol = symbol.clone();
+                                let http = http.clone();
+                                let tracking = Arc::clone(&tracking);
+                                let emitter = emitter.clone();
+                                async move {
+                                    let target =
+                                        BackpackOrderTargetParams::by_order_id(&symbol, &ord.id);
+                                    match http.raw().cancel_order(&target).await {
+                                        Ok(BackpackCancelOutcome::Cancelled(cancelled)) => {
+                                            reconcile_cancelled_order(
+                                                &cancelled,
+                                                cmd.instrument_id,
+                                                &http,
+                                                &tracking,
+                                                &emitter,
+                                                account_id,
+                                                clock,
+                                            )
+                                            .await;
+                                        }
+                                        Ok(BackpackCancelOutcome::Pending) => {}
+                                        Err(e) => {
+                                            log::warn!(
+                                                "Backpack side-filtered cancel failed for order {}: {e}",
+                                                ord.id
+                                            );
+                                        }
+                                    }
                                 }
-                                Ok(BackpackCancelOutcome::Pending) => {}
-                                Err(e) => {
-                                    log::warn!(
-                                        "Backpack side-filtered cancel failed for order {}: {e}",
-                                        ord.id
-                                    );
-                                }
-                            }
-                        }
+                            })
+                            .await;
                     }
                     Err(e) => {
                         log::error!(
@@ -2102,11 +2344,26 @@ impl ExecutionClient for BackpackExecutionClient {
     }
 
     fn query_account(&self, _cmd: QueryAccount) -> anyhow::Result<()> {
+        if let Some(ref tx) = self.collateral_refresh_tx {
+            match tx.try_send(()) {
+                Ok(()) | Err(mpsc::error::TrySendError::Full(())) => return Ok(()),
+                Err(mpsc::error::TrySendError::Closed(())) => {}
+            }
+        }
         let http = self.http_client.clone();
         let emitter = self.emitter.clone();
         let clock = self.clock;
+        let cancel = self.cancellation_token.clone();
         self.try_spawn_task(async move {
-            match http.raw().get_collateral().await {
+            let fetch = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                res = http.raw().get_collateral() => res,
+            };
+            if cancel.is_cancelled() {
+                return;
+            }
+            match fetch {
                 Ok(collateral) => match parse_collateral_account_state(&collateral) {
                     Ok((balances, margins)) => {
                         emitter.emit_account_state(
@@ -2743,5 +3000,268 @@ mod tests {
             .unwrap();
         assert_eq!(status, BackpackOrderStatus::Cancelled);
         assert_eq!(ts, UnixNanos::from(200));
+    }
+
+    #[rstest]
+    #[case(Some(true), true)]
+    #[case(Some(false), false)]
+    #[case(None, false)]
+    fn test_ws_order_status_report_preserves_post_only_flag(
+        #[case] wire_y: Option<bool>,
+        #[case] expected_post_only: bool,
+    ) {
+        let mkt_json = r#"{"baseSymbol":"SOL","filters":{"price":{"maxPrice":"10000","minPrice":"0.01","tickSize":"0.01"},"quantity":{"maxQuantity":null,"minQuantity":"0.01","stepSize":"0.01"}},"fundingInterval":3600000,"marketType":"PERP","orderBookState":"Open","quoteSymbol":"USDC","symbol":"SOL_USDC_PERP","visible":true}"#;
+        let market: crate::http::models::BackpackMarket = serde_json::from_str(mkt_json).unwrap();
+        let inst =
+            crate::http::parse::parse_perp_instrument(&market, *BACKPACK_VENUE, UnixNanos::from(1))
+                .unwrap();
+
+        let y_field = match wire_y {
+            Some(v) => format!(r#","y":{v}"#),
+            None => String::new(),
+        };
+        let raw = format!(
+            r#"{{"e":"orderAccepted","E":1797158483000000,"T":1797158483000000,"s":"SOL_USDC_PERP","S":"Bid","o":"Limit","f":"GTC","q":"0.11","p":"46.00","r":false,"X":"New","i":"87292372541","z":"0","Z":"0"{y_field}}}"#
+        );
+        let update: BackpackWsOrderUpdate = serde_json::from_str(&raw).unwrap();
+        let report = build_ws_order_status_report(
+            &update,
+            AccountId::from("BACKPACK-001"),
+            &inst,
+            None,
+            VenueOrderId::from("87292372541"),
+            UnixNanos::from(100),
+            UnixNanos::from(200),
+        )
+        .unwrap();
+        assert_eq!(report.post_only, expected_post_only);
+    }
+
+    #[rstest]
+    fn test_external_fill_before_register_merges_disjoint_and_bounds_fifo() {
+        let mut tracking = OrderTracking::default();
+        let acc = AccountId::from("BACKPACK-001");
+        let inst = InstrumentId::from("SOL_USDC_PERP.BACKPACK");
+        let vid = VenueOrderId::from("bp-ext-partial");
+        let tid1 = TradeId::from("88628858");
+        let tid2 = TradeId::from("88628859");
+
+        // External partial fill arrives before register_external_order.
+        assert!(tracking.claim_external_fill(acc, inst, vid, tid1, Decimal::new(9, 2)));
+        // Duplicate of same external trade_id is rejected.
+        assert!(!tracking.claim_external_fill(acc, inst, vid, tid1, Decimal::new(9, 2)));
+
+        // Subsequent registration with stale cached order (filled_qty == 0) inherits delivered qty.
+        let ext = test_limit_order("O-EXT-RACE", "SOL_USDC_PERP.BACKPACK", false);
+        let coid = ext.client_order_id();
+        tracking.register_external_order(acc, coid, vid, Some(ext), UnixNanos::from(100));
+        assert_eq!(tracking.delivered_filled_qty(&coid), Decimal::new(9, 2));
+        assert!(tracking.external_fill_order_fifo.is_empty());
+
+        // Deferred terminal matching delivered qty resolves immediately without stalling.
+        tracking.set_pending_terminal(
+            coid,
+            BackpackOrderStatus::Cancelled,
+            Decimal::new(9, 2),
+            UnixNanos::from(300),
+        );
+        let (_, status, _, _) = tracking
+            .take_ready_pending_terminal(coid, Some(vid))
+            .unwrap();
+        assert_eq!(status, BackpackOrderStatus::Cancelled);
+
+        // Disjoint merge + overlap dedup: cached order already has tid1 (0.04) while pre-register
+        // WS claimed both tid1 (overlap) and tid2 (0.03 distinct) -> merged total must be 0.07.
+        let mut tracking_merge = OrderTracking::default();
+        let vid_m = VenueOrderId::from("bp-ext-merge");
+        assert!(tracking_merge.claim_external_fill(acc, inst, vid_m, tid1, Decimal::new(4, 2)));
+        assert!(tracking_merge.claim_external_fill(acc, inst, vid_m, tid2, Decimal::new(3, 2)));
+        let mut cached_ord = test_limit_order("O-EXT-MERGE", "SOL_USDC_PERP.BACKPACK", false);
+        let coid_m = cached_ord.client_order_id();
+        cached_ord
+            .apply(nautilus_model::events::OrderEventAny::Submitted(
+                nautilus_model::events::OrderSubmitted::new(
+                    cached_ord.trader_id(),
+                    cached_ord.strategy_id(),
+                    inst,
+                    coid_m,
+                    acc,
+                    UUID4::new(),
+                    UnixNanos::from(30),
+                    UnixNanos::from(30),
+                ),
+            ))
+            .unwrap();
+        cached_ord
+            .apply(nautilus_model::events::OrderEventAny::Accepted(
+                nautilus_model::events::OrderAccepted::new(
+                    cached_ord.trader_id(),
+                    cached_ord.strategy_id(),
+                    inst,
+                    coid_m,
+                    vid_m,
+                    acc,
+                    UUID4::new(),
+                    UnixNanos::from(40),
+                    UnixNanos::from(40),
+                    false,
+                ),
+            ))
+            .unwrap();
+        let filled_ev = nautilus_model::events::OrderFilled::new(
+            cached_ord.trader_id(),
+            cached_ord.strategy_id(),
+            inst,
+            coid_m,
+            vid_m,
+            acc,
+            tid1,
+            cached_ord.order_side(),
+            cached_ord.order_type(),
+            Quantity::from("0.04"),
+            Price::from("57.58"),
+            Currency::USDC(),
+            LiquiditySide::Maker,
+            UUID4::new(),
+            UnixNanos::from(50),
+            UnixNanos::from(50),
+            false,
+            None,
+            None,
+            None,
+        );
+        cached_ord
+            .apply(nautilus_model::events::OrderEventAny::Filled(filled_ev))
+            .unwrap();
+        tracking_merge.register_external_order(
+            acc,
+            coid_m,
+            vid_m,
+            Some(cached_ord),
+            UnixNanos::from(100),
+        );
+        assert_eq!(
+            tracking_merge.delivered_filled_qty(&coid_m),
+            Decimal::new(7, 2)
+        );
+
+        // Unregistered external fill tracking stays strictly bounded by FIFO eviction.
+        let mut tracking_cap = OrderTracking::default();
+        for idx in 0..(MAX_PENDING_EXTERNAL_FILL_ORDERS + 25) {
+            let v = VenueOrderId::from(format!("bp-cap-{idx}").as_str());
+            let t = TradeId::from(format!("t-cap-{idx}").as_str());
+            assert!(tracking_cap.claim_external_fill(acc, inst, v, t, Decimal::ONE));
+        }
+        assert_eq!(
+            tracking_cap.external_fills_by_venue_id.len(),
+            MAX_PENDING_EXTERNAL_FILL_ORDERS
+        );
+        assert!(
+            !tracking_cap
+                .external_fills_by_venue_id
+                .contains_key(&VenueOrderId::from("bp-cap-0"))
+        );
+        assert!(
+            tracking_cap
+                .external_fills_by_venue_id
+                .contains_key(&VenueOrderId::from(
+                    format!("bp-cap-{}", MAX_PENDING_EXTERNAL_FILL_ORDERS + 24).as_str()
+                ))
+        );
+
+        // Registration after FIFO eviction: delivered qty recovers cleanly from seen_fills via
+        // targeted REST fill history without re-emitting the already-delivered fill.
+        let evicted_vid = VenueOrderId::from("bp-cap-0");
+        let evicted_tid = TradeId::from("t-cap-0");
+        let evicted_ord = test_limit_order("O-EXT-EVICTED", "SOL_USDC_PERP.BACKPACK", false);
+        let evicted_coid = evicted_ord.client_order_id();
+        tracking_cap.register_external_order(
+            acc,
+            evicted_coid,
+            evicted_vid,
+            Some(evicted_ord),
+            UnixNanos::from(200),
+        );
+        assert_eq!(
+            tracking_cap.delivered_filled_qty(&evicted_coid),
+            Decimal::ZERO
+        );
+        // Replaying the already-delivered trade does not re-emit a duplicate fill.
+        assert!(!tracking_cap.claim_fill(acc, inst, evicted_tid, Some(evicted_coid), Decimal::ONE));
+        // Pending terminal waits until seen-fill reconciliation reconstructs delivered qty.
+        tracking_cap.set_pending_terminal(
+            evicted_coid,
+            BackpackOrderStatus::Cancelled,
+            Decimal::ONE,
+            UnixNanos::from(300),
+        );
+        assert!(
+            tracking_cap
+                .take_ready_pending_terminal(evicted_coid, Some(evicted_vid))
+                .is_none()
+        );
+        tracking_cap.sync_delivered_qty_from_seen_fills(
+            acc,
+            inst,
+            evicted_coid,
+            &[(evicted_tid, Decimal::ONE), (evicted_tid, Decimal::ONE)],
+        );
+        assert_eq!(
+            tracking_cap.delivered_filled_qty(&evicted_coid),
+            Decimal::ONE
+        );
+        let (_, status, _, _) = tracking_cap
+            .take_ready_pending_terminal(evicted_coid, Some(evicted_vid))
+            .unwrap();
+        assert_eq!(status, BackpackOrderStatus::Cancelled);
+    }
+
+    #[rstest]
+    fn test_external_fill_dispatch_failure_leaves_fill_unclaimed() {
+        let mkt_json = r#"{"baseSymbol":"SOL","filters":{"price":{"maxPrice":"10000","minPrice":"0.01","tickSize":"0.01"},"quantity":{"maxQuantity":null,"minQuantity":"0.01","stepSize":"0.01"}},"fundingInterval":3600000,"marketType":"PERP","orderBookState":"Open","quoteSymbol":"USDC","symbol":"SOL_USDC_PERP","visible":true}"#;
+        let market: crate::http::models::BackpackMarket = serde_json::from_str(mkt_json).unwrap();
+        let inst =
+            crate::http::parse::parse_perp_instrument(&market, *BACKPACK_VENUE, UnixNanos::from(1))
+                .unwrap();
+        let raw_http = BackpackRawHttpClient::new(
+            crate::common::enums::BackpackEnvironment::Mainnet,
+            None,
+            10,
+            None,
+            None,
+            crate::signing::BackpackReceiveWindow::default(),
+        )
+        .unwrap();
+        let http = BackpackHttpClient::from_raw(raw_http);
+        http.cache_instrument(inst);
+
+        let clock = get_atomic_clock_realtime();
+        let acc = AccountId::from("BACKPACK-001");
+        let mut emitter = ExecutionEventEmitter::new(
+            clock,
+            TraderId::from("TRADER-001"),
+            acc,
+            nautilus_model::enums::AccountType::Margin,
+            None,
+        );
+        // Bind a closed receiver so try_send_execution_report returns Err.
+        let (tx, rx) = mpsc::unbounded_channel();
+        drop(rx);
+        emitter.set_sender(tx);
+
+        let tracking = Arc::new(Mutex::new(OrderTracking::default()));
+        let raw = r#"{"e":"orderFill","E":1797158483000000,"T":1797158483000000,"s":"SOL_USDC_PERP","S":"Bid","o":"Limit","f":"GTC","q":"0.11","p":"57.58","r":false,"X":"PartiallyFilled","i":"bp-ext-fail","t":991122,"l":"0.05","L":"57.58","z":"0.05","Z":"2.879","n":"0.001","N":"USDC","m":true}"#;
+        let update: BackpackWsOrderUpdate = serde_json::from_str(raw).unwrap();
+
+        handle_ws_order_update(&update, &http, &emitter, &tracking, acc, clock);
+
+        let guard = tracking.lock();
+        assert!(!guard.has_seen_fill(
+            acc,
+            InstrumentId::from("SOL_USDC_PERP.BACKPACK"),
+            TradeId::from("991122"),
+        ));
+        assert!(guard.external_fills_by_venue_id.is_empty());
+        assert!(guard.external_fill_order_fifo.is_empty());
     }
 }

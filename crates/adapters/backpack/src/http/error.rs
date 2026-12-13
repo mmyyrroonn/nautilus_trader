@@ -208,4 +208,36 @@ mod tests {
         };
         assert!(!transport.is_definitive_rejection());
     }
+
+    #[rstest]
+    fn test_mainnet_wire_error_fixtures_classification() {
+        // Observed live on Backpack mainnet for crossed postOnly=true LIMIT GTC.
+        let crossed_post_only = parse_venue_error(
+            400,
+            br#"{"code":"INVALID_ORDER","message":"Order would immediately match and take"}"#,
+            None,
+        );
+        assert!(crossed_post_only.is_definitive_rejection());
+        assert!(crossed_post_only.is_post_only_rejection());
+        assert!(!crossed_post_only.is_not_found());
+
+        // Observed live on Backpack mainnet for duplicate DELETE /api/v1/order.
+        let dup_cancel = parse_venue_error(
+            400,
+            br#"{"code":"INVALID_CLIENT_REQUEST","message":"Order not found"}"#,
+            None,
+        );
+        assert!(dup_cancel.is_definitive_rejection());
+        assert!(!dup_cancel.is_post_only_rejection());
+        assert!(!dup_cancel.is_not_found());
+
+        // Observed live on Backpack mainnet for GET /api/v1/order on a closed order.
+        let closed_query = parse_venue_error(
+            404,
+            br#"{"code":"RESOURCE_NOT_FOUND","message":"Not Found"}"#,
+            None,
+        );
+        assert!(closed_query.is_not_found());
+        assert!(closed_query.is_definitive_rejection());
+    }
 }
