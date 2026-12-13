@@ -4,6 +4,7 @@
 from . import aperiodic
 from . import architect_ax
 from . import arcus
+from . import aster
 from . import backpack
 from . import betfair
 from . import binance
@@ -31,6 +32,7 @@ __all__ = [
     "aperiodic",
     "architect_ax",
     "arcus",
+    "aster",
     "backpack",
     "betfair",
     "binance",
