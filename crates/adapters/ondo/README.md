@@ -110,7 +110,7 @@ strategy legs do not create separate venue positions.
 
 The explicit limits include per-order notional, aggregate position and outstanding entry exposure,
 available USDC margin, live orders, application request rate and unresolved orders. The per-order
-ceiling cannot exceed USD 100 and the aggregate ceiling cannot exceed USD 500. Admission requires
+ceiling must be positive and cannot exceed the aggregate ceiling. Admission requires
 native metadata, fresh native quotes, verified identity, complete account reconciliation, a healthy
 journal and genuine DMS acknowledgements. An unresolved submission retains its original ID and
 suspends new risk; recovery queries that identity without resubmitting it. External open orders or

@@ -35,10 +35,10 @@ use super::*;
 pub struct OndoContinuousExecutionConfig {
     /// The perpetual instruments this execution session may trade.
     pub instrument_ids: Vec<InstrumentId>,
-    /// The exact per-order notional ceiling, at most USD 100.
+    /// The exact per-order notional ceiling.
     #[serde(deserialize_with = "deserialize_exact_decimal")]
     pub max_notional_per_order_usd: Decimal,
-    /// The exact gross position and outstanding entry exposure ceiling, at most USD 500.
+    /// The exact gross position and outstanding entry exposure ceiling.
     #[serde(deserialize_with = "deserialize_exact_decimal")]
     pub max_gross_exposure_usd: Decimal,
     /// The minimum authoritative available USDC margin for additional risk.
@@ -78,9 +78,7 @@ impl OndoContinuousExecutionConfig {
                     || !id.to_string().ends_with("-PERP.ONDO")
             })
             || self.max_notional_per_order_usd <= Decimal::ZERO
-            || self.max_notional_per_order_usd > Decimal::from(100)
             || self.max_gross_exposure_usd <= Decimal::ZERO
-            || self.max_gross_exposure_usd > Decimal::from(500)
             || self.max_notional_per_order_usd > self.max_gross_exposure_usd
             || self.min_available_margin_usdc <= Decimal::ZERO
             || self.max_live_orders == 0
@@ -2187,12 +2185,20 @@ mod tests {
     #[rstest]
     fn test_continuous_exact_limits_and_supported_time_in_force_are_explicit() {
         let mut limits = config();
+        limits.max_notional_per_order_usd = Decimal::from(500);
+        limits.max_gross_exposure_usd = Decimal::from(1500);
+        assert!(limits.validate().is_ok());
+
         limits.max_notional_per_order_usd =
-            Decimal::from_str_exact("100.00000000000000000001").unwrap();
+            Decimal::from_str_exact("1500.00000000000000000001").unwrap();
         assert!(limits.validate().is_err());
+
         limits = config();
-        limits.max_gross_exposure_usd =
-            Decimal::from_str_exact("500.00000000000000000001").unwrap();
+        limits.max_notional_per_order_usd = Decimal::ZERO;
+        assert!(limits.validate().is_err());
+
+        limits = config();
+        limits.max_gross_exposure_usd = Decimal::ZERO;
         assert!(limits.validate().is_err());
         let (guard, _, path) = authority(config());
         assert!(
