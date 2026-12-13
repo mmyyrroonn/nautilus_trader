@@ -26,6 +26,7 @@ adapters = [
   "dep:nautilus-aperiodic",
   "dep:nautilus-architect-ax",
   "dep:nautilus-arcus",
+  "dep:nautilus-backpack",
   "dep:nautilus-betfair",
   "dep:nautilus-binance",
   "dep:nautilus-bybit",
@@ -68,6 +69,7 @@ extension-module = [
   "nautilus-architect-ax?/extension-module",
   "nautilus-arcus?/extension-module",
   "nautilus-backtest/extension-module",
+  "nautilus-backpack?/extension-module",
   "nautilus-betfair?/extension-module",
   "nautilus-binance?/extension-module",
   "nautilus-coinapi?/extension-module",
@@ -111,6 +113,7 @@ high-precision = [
   "nautilus-testkit/high-precision",
   "nautilus-aperiodic?/high-precision",
   "nautilus-arcus?/high-precision",
+  "nautilus-backpack?/high-precision",
   "nautilus-betfair?/high-precision",
   "nautilus-binance?/high-precision",
   "nautilus-coinbase?/high-precision",
@@ -178,6 +181,9 @@ nautilus-architect-ax = { workspace = true, optional = true, features = [
   "python",
 ] }
 nautilus-arcus = { workspace = true, optional = true, features = ["python"] }
+nautilus-backpack = { workspace = true, optional = true, features = [
+  "python",
+] }
 nautilus-betfair = { workspace = true, optional = true, features = ["python"] }
 nautilus-binance = { workspace = true, optional = true, features = ["python"] }
 nautilus-blockchain = { workspace = true, features = [

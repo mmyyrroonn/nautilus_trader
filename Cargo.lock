@@ -5588,6 +5588,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "nautilus-backpack"
+version = "0.70.0"
+dependencies = [
+ "ahash",
+ "anyhow",
+ "arc-swap",
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "bon",
+ "dashmap",
+ "ed25519-dalek",
+ "futures-util",
+ "jiff 0.2.46",
+ "log",
+ "nautilus-common",
+ "nautilus-core",
+ "nautilus-live",
+ "nautilus-model",
+ "nautilus-network",
+ "nautilus-system",
+ "parking_lot 0.13.0",
+ "pyo3",
+ "pyo3-stub-gen",
+ "rstest",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "strum",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "url",
+ "ustr",
+ "zeroize",
+]
+
+[[package]]
 name = "nautilus-backtest"
 version = "0.70.0"
 dependencies = [
@@ -7035,6 +7074,7 @@ dependencies = [
  "nautilus-aperiodic",
  "nautilus-architect-ax",
  "nautilus-arcus",
+ "nautilus-backpack",
  "nautilus-backtest",
  "nautilus-betfair",
  "nautilus-binance",

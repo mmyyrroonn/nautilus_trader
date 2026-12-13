@@ -38,6 +38,7 @@ ADAPTERS = sorted(p.name for p in ADAPTERS_ROOT.iterdir() if (p / "__init__.py")
 VENUE_ADAPTERS = {
     "architect_ax": "AX",
     "arcus": "ARCUS",
+    "backpack": "BACKPACK",
     "betfair": "BETFAIR",
     "binance": "BINANCE",
     "bybit": "BYBIT",
@@ -233,6 +234,7 @@ def test_known_adapter_set_is_complete() -> None:
         "aperiodic",
         "architect_ax",
         "arcus",
+        "backpack",
         "betfair",
         "binance",
         "blockchain",
