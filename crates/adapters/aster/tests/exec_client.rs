@@ -51,8 +51,8 @@ use nautilus_common::{
     messages::{
         ExecutionEvent, ExecutionReport,
         execution::{
-            CancelAllOrders, CancelOrder, GeneratePositionStatusReportsBuilder, ModifyOrder,
-            SubmitOrder,
+            CancelAllOrders, CancelOrder, GenerateOrderStatusReportBuilder,
+            GeneratePositionStatusReportsBuilder, ModifyOrder, SubmitOrder,
         },
     },
     testing::wait_until_async,
@@ -958,6 +958,94 @@ async fn test_exec_client_positions_omit_means_flat_and_mass_status_orphan_fill(
     );
     assert!(!mass.fill_reports().is_empty());
     assert!(!mass.order_reports().is_empty());
+
+    client.disconnect().await.expect("disconnect succeeds");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_exec_client_codex_reconciliation_regressions() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+    replace_exec_event_sender(tx);
+
+    let state = MockExecState::new();
+    // Resting older GTC order present ONLY in openOrders (absent from bounded allOrders).
+    let mut resting = load_fixture_json("http_order.json");
+    resting["orderId"] = json!(555_111);
+    resting["symbol"] = json!("BTCUSDT");
+    resting["clientOrderId"] = json!("older-gtc-resting");
+    *state.open_orders_payload.lock().await = json!([resting]);
+    *state.all_orders_payload.lock().await = json!([]);
+    *state.user_trades_payload.lock().await = json!([]);
+    *state.positions_payload.lock().await = json!([]);
+
+    let addr = start_mock_exec_server(state.clone()).await;
+    let (mut client, _cache) = build_exec_client(addr, vec!["BTCUSDT-PERP.ASTER".to_string()]);
+    client.connect().await.expect("connect succeeds");
+
+    // 1. Default mass status (lookback_mins = None) must include older openOrders AND set explicit
+    // report window (never claiming unbounded when a 24h cutoff was applied).
+    let mass = client
+        .generate_mass_status(None)
+        .await
+        .expect("mass status")
+        .expect("Some(ExecutionMassStatus)");
+    assert!(
+        mass.order_reports()
+            .values()
+            .any(|r| r.venue_order_id == VenueOrderId::from("555111")),
+        "older resting open order must be merged into mass status"
+    );
+    assert!(
+        mass.lookback_start().is_some(),
+        "default 24h-bounded mass status must publish explicit lookback_start"
+    );
+
+    // 2. Unloaded instrument probe must return Err, NOT Ok(None).
+    let unloaded_cmd = GenerateOrderStatusReportBuilder::default()
+        .instrument_id(Some(InstrumentId::from("SOLUSDT-PERP.ASTER")))
+        .venue_order_id(Some(VenueOrderId::from("999")))
+        .command_id(UUID4::new())
+        .ts_init(UnixNanos::default())
+        .build()
+        .unwrap();
+    assert!(
+        client
+            .generate_order_status_report(&unloaded_cmd)
+            .await
+            .is_err(),
+        "unloaded instrument must error instead of reporting venue absence Ok(None)"
+    );
+
+    // 3. Unparseable in-scope position row must fail instead of emitting a partial snapshot.
+    *state.positions_payload.lock().await = json!([
+        {
+            "symbol": "BTCUSDT",
+            "positionAmt": "not-a-decimal",
+            "entryPrice": "95000.0",
+            "markPrice": "95100.0",
+            "unRealizedProfit": "0",
+            "liquidationPrice": "0",
+            "leverage": "5",
+            "marginType": "cross",
+            "isolatedMargin": "0",
+            "isAutoAddMargin": "false",
+            "positionSide": "BOTH",
+            "updateTime": 1_736_000_000_000_i64
+        }
+    ]);
+    let pos_cmd = GeneratePositionStatusReportsBuilder::default()
+        .command_id(UUID4::new())
+        .ts_init(UnixNanos::default())
+        .build()
+        .unwrap();
+    assert!(
+        client
+            .generate_position_status_reports(&pos_cmd)
+            .await
+            .is_err(),
+        "malformed in-scope position row must return Err to prevent synthetic flat closure"
+    );
 
     client.disconnect().await.expect("disconnect succeeds");
 }

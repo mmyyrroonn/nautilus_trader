@@ -23,19 +23,19 @@ use nautilus_model::{
     },
     enums::{
         AggregationSource, AggressorSide, BarAggregation, BookAction, LiquiditySide, OrderSide,
-        OrderType, PriceType, RecordFlag,
+        OrderType, PriceType, RecordFlag, TrailingOffsetType,
     },
     identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     reports::{FillReport, OrderStatusReport},
-    types::{Currency, Money},
+    types::{Currency, Money, Price},
 };
 use rust_decimal::Decimal;
 
 use crate::{
     common::{
         currency::resolve_currency,
-        enums::AsterKlineInterval,
+        enums::{AsterKlineInterval, AsterOrderType, parse_aster_trigger_type},
         parse::{millis_to_nanos, parse_decimal, parse_price, parse_quantity},
     },
     http::models::{AsterAggTrade, AsterFundingRateRecord, AsterKline, AsterOrderBookSnapshot},
@@ -304,9 +304,12 @@ pub fn parse_mark_price(
     ts_init: UnixNanos,
 ) -> anyhow::Result<(MarkPriceUpdate, IndexPriceUpdate, FundingRateUpdate)> {
     let instrument_id = instrument.id();
-    let pp = instrument.price_precision();
-    let mark_price = parse_price(&msg.mark_price, pp, "mark_price")?;
-    let index_price = parse_price(&msg.index_price, pp, "index_price")?;
+    // Mark and index prices are reference quotes published at higher decimal precision than the
+    // order-book tick size (e.g. 8 decimals on BTCUSDT); preserve exact supplied precision.
+    let mark_price = Price::from_decimal(parse_decimal(&msg.mark_price, "mark_price")?)
+        .map_err(|e| anyhow::anyhow!("invalid Aster mark_price '{}': {e}", msg.mark_price))?;
+    let index_price = Price::from_decimal(parse_decimal(&msg.index_price, "index_price")?)
+        .map_err(|e| anyhow::anyhow!("invalid Aster index_price '{}': {e}", msg.index_price))?;
     let rate = parse_decimal(&msg.funding_rate, "funding_rate")?;
     let ts_event = if msg.event_time > 0 {
         millis_to_nanos(msg.event_time)
@@ -500,11 +503,29 @@ pub fn parse_order_update_to_status_report(
     report.post_only = o.time_in_force.is_post_only();
     report.reduce_only = o.is_reduce_only;
 
-    if !o.stop_price.is_empty()
-        && let Ok(trigger) = parse_price(&o.stop_price, price_precision, "stop_price")
+    let stop_or_activate = if o.stop_price.is_empty() {
+        o.activate_price.as_deref().filter(|s| !s.is_empty())
+    } else {
+        Some(o.stop_price.as_str())
+    };
+    if let Some(raw) = stop_or_activate
+        && let Ok(trigger) = parse_price(raw, price_precision, "stop_price")
         && !trigger.is_zero()
     {
         report.trigger_price = Some(trigger);
+    }
+
+    if o.order_type.is_conditional() || report.trigger_price.is_some() {
+        report.trigger_type = Some(parse_aster_trigger_type(o.working_type.as_deref()));
+    }
+
+    if o.order_type == AsterOrderType::TrailingStopMarket
+        && let Some(raw) = o.callback_rate.as_deref()
+        && let Ok(pct) = parse_decimal(raw, "callback_rate")
+        && pct > Decimal::ZERO
+    {
+        report.trailing_offset = Some(pct * Decimal::from(100));
+        report.trailing_offset_type = Some(TrailingOffsetType::BasisPoints);
     }
 
     if filled_qty.as_decimal() > Decimal::ZERO
@@ -587,4 +608,57 @@ pub fn parse_order_update_to_fill_report(
         ts_init,
         None,
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use nautilus_model::{
+        identifiers::{Symbol, Venue},
+        instruments::CryptoPerpetual,
+        types::Quantity,
+    };
+    use rstest::rstest;
+    use ustr::Ustr;
+
+    use super::*;
+
+    fn test_btc_instrument() -> InstrumentAny {
+        let id = InstrumentId::from("BTCUSDT-PERP.ASTER");
+        let perp = CryptoPerpetual::builder()
+            .instrument_id(id)
+            .raw_symbol(Symbol::from("BTCUSDT"))
+            .base_currency(Currency::BTC())
+            .quote_currency(Currency::USDT())
+            .settlement_currency(Currency::USDT())
+            .is_inverse(false)
+            .price_precision(2)
+            .size_precision(3)
+            .price_increment(Price::from("0.01"))
+            .size_increment(Quantity::from("0.001"))
+            .lot_size(Quantity::from("0.001"))
+            .ts_event(UnixNanos::default())
+            .ts_init(UnixNanos::default())
+            .build()
+            .unwrap();
+        InstrumentAny::CryptoPerpetual(perp)
+    }
+
+    #[rstest]
+    fn test_mark_and_index_price_preserve_full_decimal_precision() {
+        let _venue = Venue::from("ASTER");
+        let inst = test_btc_instrument();
+        let msg = AsterMarkPriceMsg {
+            event_time: 1_736_000_000_000,
+            symbol: Ustr::from("BTCUSDT"),
+            mark_price: "11794.15000000".to_string(),
+            index_price: "11784.62659091".to_string(),
+            estimated_settle_price: None,
+            funding_rate: "0.00038167".to_string(),
+            next_funding_time: 1_736_006_400_000,
+        };
+
+        let (mark, index, _funding) = parse_mark_price(&msg, &inst, UnixNanos::default()).unwrap();
+        assert_eq!(mark.value.to_string(), "11794.15000000");
+        assert_eq!(index.value.to_string(), "11784.62659091");
+    }
 }

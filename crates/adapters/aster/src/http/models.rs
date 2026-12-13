@@ -20,7 +20,7 @@
 
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    enums::{LiquiditySide, OrderSide, OrderType},
+    enums::{LiquiditySide, OrderSide, OrderType, TrailingOffsetType},
     identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
     reports::{FillReport, OrderStatusReport},
     types::{Currency, Money},
@@ -34,7 +34,7 @@ use crate::common::{
     currency::resolve_currency,
     enums::{
         AsterMarginType, AsterOrderStatus, AsterOrderType, AsterPositionSide, AsterSide,
-        AsterTimeInForce, AsterTradingStatus,
+        AsterTimeInForce, AsterTradingStatus, parse_aster_trigger_type,
     },
     parse::{
         flexible_i64, flexible_opt_i64, flexible_u64, millis_to_nanos, parse_decimal, parse_price,
@@ -356,6 +356,15 @@ pub struct AsterOrder {
     /// Whether the order closes the whole position.
     #[serde(default)]
     pub close_position: Option<bool>,
+    /// Trigger working type (`CONTRACT_PRICE` or `MARK_PRICE`).
+    #[serde(default)]
+    pub working_type: Option<String>,
+    /// Activation price for `TRAILING_STOP_MARKET` orders.
+    #[serde(default)]
+    pub activate_price: Option<String>,
+    /// Trailing callback rate in percent (e.g. `"0.5"` = `0.5%` = `50` bps).
+    #[serde(default)]
+    pub price_rate: Option<String>,
     /// Order creation time in milliseconds.
     #[serde(default, deserialize_with = "flexible_opt_i64")]
     pub time: Option<i64>,
@@ -415,11 +424,28 @@ impl AsterOrder {
         report.post_only = self.is_post_only();
         report.reduce_only = self.reduce_only.unwrap_or(false);
 
-        if let Some(raw) = self.stop_price.as_deref()
+        if let Some(raw) = self
+            .stop_price
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.activate_price.as_deref().filter(|s| !s.is_empty()))
             && let Ok(trigger) = parse_price(raw, price_precision, "stopPrice")
             && !trigger.is_zero()
         {
             report.trigger_price = Some(trigger);
+        }
+
+        if self.order_type.is_conditional() || report.trigger_price.is_some() {
+            report.trigger_type = Some(parse_aster_trigger_type(self.working_type.as_deref()));
+        }
+
+        if self.order_type == AsterOrderType::TrailingStopMarket
+            && let Some(raw) = self.price_rate.as_deref()
+            && let Ok(pct) = parse_decimal(raw, "priceRate")
+            && pct > Decimal::ZERO
+        {
+            report.trailing_offset = Some(pct * Decimal::from(100));
+            report.trailing_offset_type = Some(TrailingOffsetType::BasisPoints);
         }
 
         if report.filled_qty.as_decimal() > Decimal::ZERO
@@ -859,5 +885,31 @@ mod tests {
         assert_eq!(kline.open, "35000.1");
         assert_eq!(kline.close, "35050.5");
         assert_eq!(kline.num_trades, 42);
+    }
+
+    #[rstest]
+    fn test_trailing_stop_open_order_populates_trigger_and_trailing_fields() {
+        use nautilus_model::enums::TriggerType;
+
+        let orders: Vec<AsterOrder> = serde_json::from_value(fixture(OPEN_ORDERS)).unwrap();
+        assert_eq!(orders.len(), 1);
+        let report = orders[0]
+            .to_order_status_report(
+                account_id(),
+                instrument_id(),
+                2,
+                3,
+                true,
+                UnixNanos::default(),
+            )
+            .unwrap();
+        assert_eq!(report.order_type, OrderType::TrailingStopMarket);
+        assert_eq!(report.trigger_type, Some(TriggerType::LastPrice));
+        assert!(report.trigger_price.is_some());
+        assert_eq!(
+            report.trailing_offset_type,
+            Some(TrailingOffsetType::BasisPoints)
+        );
+        assert!(report.trailing_offset.is_some_and(|v| v > Decimal::ZERO));
     }
 }

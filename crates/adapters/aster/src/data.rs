@@ -50,8 +50,8 @@ use nautilus_core::{
     time::{AtomicTime, get_atomic_clock_realtime},
 };
 use nautilus_model::{
-    data::Data,
-    enums::BookType,
+    data::{Data, OrderBookDeltas},
+    enums::{AggregationSource, BookType},
     identifiers::{ClientId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
@@ -122,6 +122,14 @@ impl InstrumentStore {
     }
 }
 
+#[derive(Debug)]
+struct CompletedBookSnapshot {
+    instrument: InstrumentAny,
+    generation: u64,
+    last_update_id: u64,
+    deltas: OrderBookDeltas,
+}
+
 /// Live market-data client for Aster USD-M perpetuals.
 #[derive(Debug)]
 pub struct AsterDataClient {
@@ -135,6 +143,7 @@ pub struct AsterDataClient {
     data_sender: EventSender<DataEvent>,
     instruments: Arc<RwLock<InstrumentStore>>,
     book_sync: Arc<AsterBookSync>,
+    snapshot_tx: Arc<Mutex<Option<mpsc::UnboundedSender<CompletedBookSnapshot>>>>,
     mark_interests: Arc<Mutex<AHashMap<InstrumentId, MarkStreamInterests>>>,
     is_connected: AtomicBool,
     cancellation_token: CancellationToken,
@@ -182,6 +191,7 @@ impl AsterDataClient {
             data_sender: get_data_event_sender(),
             instruments: Arc::new(RwLock::new(InstrumentStore::default())),
             book_sync: Arc::new(AsterBookSync::new()),
+            snapshot_tx: Arc::new(Mutex::new(None)),
             mark_interests: Arc::new(Mutex::new(AHashMap::new())),
             is_connected: AtomicBool::new(false),
             cancellation_token: CancellationToken::new(),
@@ -241,7 +251,13 @@ impl AsterDataClient {
         Ok(loaded)
     }
 
-    fn spawn_ws_dispatch(&self, mut rx: mpsc::UnboundedReceiver<AsterMarketWsMessage>) {
+    fn spawn_ws_dispatch(
+        &self,
+        mut rx: mpsc::UnboundedReceiver<AsterMarketWsMessage>,
+    ) -> mpsc::UnboundedSender<CompletedBookSnapshot> {
+        let (snap_tx, mut snap_rx) = mpsc::unbounded_channel::<CompletedBookSnapshot>();
+        *self.snapshot_tx.lock() = Some(snap_tx.clone());
+
         let instruments = Arc::clone(&self.instruments);
         let book_sync = Arc::clone(&self.book_sync);
         let mark_interests = Arc::clone(&self.mark_interests);
@@ -249,130 +265,161 @@ impl AsterDataClient {
         let sender = self.data_sender.clone();
         let clock = self.clock;
         let cancel = self.cancellation_token.clone();
+        let snap_tx_loop = snap_tx.clone();
 
         self.spawn_task(async move {
             loop {
-                let message = tokio::select! {
+                tokio::select! {
+                    biased;
                     () = cancel.cancelled() => break,
-                    maybe = rx.recv() => match maybe {
-                        Some(msg) => msg,
-                        None => break,
-                    }
-                };
-
-                let ts_init = clock.get_time_ns();
-                match message {
-                    AsterMarketWsMessage::BookTicker(msg) => {
-                        let Some(instrument) = instruments.read().get_by_symbol(&msg.symbol) else {
-                            continue;
+                    maybe_snap = snap_rx.recv() => {
+                        let Some(completed) = maybe_snap else {
+                            break;
                         };
-                        match parse_book_ticker(&msg, &instrument, ts_init) {
-                            Ok(quote) => send_data(&sender, Data::Quote(quote)),
-                            Err(e) => log::warn!("Failed to parse Aster bookTicker: {e}"),
-                        }
-                    }
-                    AsterMarketWsMessage::AggTrade(msg) => {
-                        let Some(instrument) = instruments.read().get_by_symbol(&msg.symbol) else {
-                            continue;
-                        };
-                        match parse_ws_agg_trade(&msg, &instrument, ts_init) {
-                            Ok(trade) => send_data(&sender, Data::Trade(trade)),
-                            Err(e) => log::warn!("Failed to parse Aster aggTrade: {e}"),
-                        }
-                    }
-                    AsterMarketWsMessage::DepthUpdate(msg) => {
-                        let Some(instrument) = instruments.read().get_by_symbol(&msg.symbol) else {
-                            continue;
-                        };
-                        let instrument_id = instrument.id();
-                        let deltas = match parse_depth_diff(&msg, &instrument, ts_init) {
-                            Ok(d) => d,
-                            Err(e) => {
-                                log::warn!("Failed to parse Aster depth diff: {e}");
-                                continue;
-                            }
-                        };
-                        let diff = AsterDepthDiff {
-                            first_update_id: msg.first_update_id,
-                            final_update_id: msg.final_update_id,
-                            prev_final_update_id: msg.prev_final_update_id,
-                            deltas,
-                        };
-                        let outcome = book_sync.handle_diff(instrument_id, diff);
+                        let instrument_id = completed.instrument.id();
+                        let outcome = book_sync.apply_snapshot(
+                            instrument_id,
+                            completed.generation,
+                            completed.last_update_id,
+                            completed.deltas,
+                        );
                         for batch in outcome.emit {
                             send_data(&sender, Data::BookDeltas(Box::new(batch)));
                         }
-                        if let Some(generation) = outcome.fetch_snapshot_gen {
+                        if let Some(next_gen) = outcome.fetch_snapshot_gen {
                             spawn_book_snapshot_fetch(
                                 http.clone(),
                                 Arc::clone(&book_sync),
-                                sender.clone(),
-                                instrument,
-                                generation,
+                                snap_tx_loop.clone(),
+                                completed.instrument,
+                                next_gen,
                                 clock,
                                 cancel.clone(),
                             );
                         }
                     }
-                    AsterMarketWsMessage::MarkPrice(msg) => {
-                        let Some(instrument) = instruments.read().get_by_symbol(&msg.symbol) else {
-                            continue;
+                    maybe = rx.recv() => {
+                        let Some(message) = maybe else {
+                            break;
                         };
-                        let interests = mark_interests
-                            .lock()
-                            .get(&instrument.id())
-                            .copied()
-                            .unwrap_or_default();
-                        if !interests.any() {
-                            continue;
-                        }
-                        match parse_mark_price(&msg, &instrument, ts_init) {
-                            Ok((mark, index, funding)) => {
-                                if interests.mark_price {
-                                    send_data(&sender, Data::MarkPrice(mark));
-                                }
-                                if interests.index_price {
-                                    send_data(&sender, Data::IndexPrice(index));
-                                }
-                                if interests.funding_rate {
-                                    send_data(&sender, Data::FundingRate(funding));
+
+                        let ts_init = clock.get_time_ns();
+                        match message {
+                            AsterMarketWsMessage::BookTicker(msg) => {
+                                let Some(instrument) = instruments.read().get_by_symbol(&msg.symbol) else {
+                                    continue;
+                                };
+                                match parse_book_ticker(&msg, &instrument, ts_init) {
+                                    Ok(quote) => send_data(&sender, Data::Quote(quote)),
+                                    Err(e) => log::warn!("Failed to parse Aster bookTicker: {e}"),
                                 }
                             }
-                            Err(e) => log::warn!("Failed to parse Aster markPriceUpdate: {e}"),
-                        }
-                    }
-                    AsterMarketWsMessage::Kline(msg) => {
-                        let Some(instrument) = instruments.read().get_by_symbol(&msg.symbol) else {
-                            continue;
-                        };
-                        match parse_ws_kline(&msg, &instrument, ts_init) {
-                            Ok(Some(bar)) => send_data(&sender, Data::Bar(bar)),
-                            Ok(None) => {}
-                            Err(e) => log::warn!("Failed to parse Aster kline: {e}"),
-                        }
-                    }
-                    AsterMarketWsMessage::Reconnected => {
-                        let to_recover = book_sync.reset_all_on_reconnect();
-                        for (instrument_id, generation) in to_recover {
-                            if let Some(instrument) = instruments.read().get_by_id(&instrument_id) {
-                                spawn_book_snapshot_fetch(
-                                    http.clone(),
-                                    Arc::clone(&book_sync),
-                                    sender.clone(),
-                                    instrument,
-                                    generation,
-                                    clock,
-                                    cancel.clone(),
-                                );
+                            AsterMarketWsMessage::AggTrade(msg) => {
+                                let Some(instrument) = instruments.read().get_by_symbol(&msg.symbol) else {
+                                    continue;
+                                };
+                                match parse_ws_agg_trade(&msg, &instrument, ts_init) {
+                                    Ok(trade) => send_data(&sender, Data::Trade(trade)),
+                                    Err(e) => log::warn!("Failed to parse Aster aggTrade: {e}"),
+                                }
+                            }
+                            AsterMarketWsMessage::DepthUpdate(msg) => {
+                                let Some(instrument) = instruments.read().get_by_symbol(&msg.symbol) else {
+                                    continue;
+                                };
+                                let instrument_id = instrument.id();
+                                let deltas = match parse_depth_diff(&msg, &instrument, ts_init) {
+                                    Ok(d) => d,
+                                    Err(e) => {
+                                        log::warn!("Failed to parse Aster depth diff: {e}");
+                                        continue;
+                                    }
+                                };
+                                let diff = AsterDepthDiff {
+                                    first_update_id: msg.first_update_id,
+                                    final_update_id: msg.final_update_id,
+                                    prev_final_update_id: msg.prev_final_update_id,
+                                    deltas,
+                                };
+                                let outcome = book_sync.handle_diff(instrument_id, diff);
+                                for batch in outcome.emit {
+                                    send_data(&sender, Data::BookDeltas(Box::new(batch)));
+                                }
+                                if let Some(generation) = outcome.fetch_snapshot_gen {
+                                    spawn_book_snapshot_fetch(
+                                        http.clone(),
+                                        Arc::clone(&book_sync),
+                                        snap_tx_loop.clone(),
+                                        instrument,
+                                        generation,
+                                        clock,
+                                        cancel.clone(),
+                                    );
+                                }
+                            }
+                            AsterMarketWsMessage::MarkPrice(msg) => {
+                                let Some(instrument) = instruments.read().get_by_symbol(&msg.symbol) else {
+                                    continue;
+                                };
+                                let interests = mark_interests
+                                    .lock()
+                                    .get(&instrument.id())
+                                    .copied()
+                                    .unwrap_or_default();
+                                if !interests.any() {
+                                    continue;
+                                }
+                                match parse_mark_price(&msg, &instrument, ts_init) {
+                                    Ok((mark, index, funding)) => {
+                                        if interests.mark_price {
+                                            send_data(&sender, Data::MarkPrice(mark));
+                                        }
+                                        if interests.index_price {
+                                            send_data(&sender, Data::IndexPrice(index));
+                                        }
+                                        if interests.funding_rate {
+                                            send_data(&sender, Data::FundingRate(funding));
+                                        }
+                                    }
+                                    Err(e) => log::warn!("Failed to parse Aster markPriceUpdate: {e}"),
+                                }
+                            }
+                            AsterMarketWsMessage::Kline(msg) => {
+                                let Some(instrument) = instruments.read().get_by_symbol(&msg.symbol) else {
+                                    continue;
+                                };
+                                match parse_ws_kline(&msg, &instrument, ts_init) {
+                                    Ok(Some(bar)) => send_data(&sender, Data::Bar(bar)),
+                                    Ok(None) => {}
+                                    Err(e) => log::warn!("Failed to parse Aster kline: {e}"),
+                                }
+                            }
+                            AsterMarketWsMessage::Reconnected => {
+                                let to_recover = book_sync.reset_all_on_reconnect();
+                                for (instrument_id, generation) in to_recover {
+                                    if let Some(instrument) = instruments.read().get_by_id(&instrument_id) {
+                                        spawn_book_snapshot_fetch(
+                                            http.clone(),
+                                            Arc::clone(&book_sync),
+                                            snap_tx_loop.clone(),
+                                            instrument,
+                                            generation,
+                                            clock,
+                                            cancel.clone(),
+                                        );
+                                    }
+                                }
+                            }
+                            AsterMarketWsMessage::Error { code, msg } => {
+                                log::error!("Aster market WebSocket error {code}: {msg}");
                             }
                         }
-                    }
-                    AsterMarketWsMessage::Error { code, msg } => {
-                        log::error!("Aster market WebSocket error {code}: {msg}");
                     }
                 }
             }
         });
+
+        snap_tx
     }
 
     fn update_mark_interest<F>(&self, instrument_id: InstrumentId, update: F)
@@ -440,6 +487,8 @@ impl DataClient for AsterDataClient {
     fn stop(&mut self) -> anyhow::Result<()> {
         log::info!("Stopping Aster data client {}", self.client_id);
         self.cancellation_token.cancel();
+        self.snapshot_tx.lock().take();
+        self.ws_client.stop_nonblocking();
         for handle in self.tasks.lock().drain(..) {
             handle.abort();
         }
@@ -479,7 +528,23 @@ impl DataClient for AsterDataClient {
             .connect()
             .await
             .context("failed to connect Aster market WebSocket")?;
-        self.spawn_ws_dispatch(rx);
+        let snap_tx = self.spawn_ws_dispatch(rx);
+
+        // Re-seed fresh snapshots for any depth subscriptions retained across disconnect/connect.
+        let retained_books = self.book_sync.reset_all_on_reconnect();
+        for (instrument_id, generation) in retained_books {
+            if let Some(instrument) = self.instruments.read().get_by_id(&instrument_id) {
+                spawn_book_snapshot_fetch(
+                    self.http_client.clone(),
+                    Arc::clone(&self.book_sync),
+                    snap_tx.clone(),
+                    instrument,
+                    generation,
+                    self.clock,
+                    self.cancellation_token.clone(),
+                );
+            }
+        }
 
         // Periodic refresh is disabled by default (0) to respect Aster exchangeInfo rate limits.
         if self.config.update_instruments_interval_mins > 0
@@ -538,21 +603,21 @@ impl DataClient for AsterDataClient {
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
-        if !self.is_connected() {
-            return Ok(());
+        let was_connected = self.is_connected.swap(false, Ordering::AcqRel);
+        if was_connected {
+            log::info!("Disconnecting Aster data client {}", self.client_id);
         }
-
-        log::info!("Disconnecting Aster data client {}", self.client_id);
         self.cancellation_token.cancel();
+        self.snapshot_tx.lock().take();
         self.ws_client.disconnect().await;
         let handles: Vec<_> = self.tasks.lock().drain(..).collect();
         for handle in handles {
             handle.abort();
             let _ = handle.await;
         }
-        self.book_sync.clear();
-        self.is_connected.store(false, Ordering::Release);
-        log::info!("Aster data client disconnected: {}", self.client_id);
+        if was_connected {
+            log::info!("Aster data client disconnected: {}", self.client_id);
+        }
         Ok(())
     }
 
@@ -583,7 +648,7 @@ impl DataClient for AsterDataClient {
             let ws = self.ws_client.clone();
             let http = self.http_client.clone();
             let book_sync = Arc::clone(&self.book_sync);
-            let sender = self.data_sender.clone();
+            let snapshot_tx = Arc::clone(&self.snapshot_tx);
             let clock = self.clock;
             let cancel = self.cancellation_token.clone();
 
@@ -595,9 +660,13 @@ impl DataClient for AsterDataClient {
                     book_sync.fail_snapshot(instrument_id, generation);
                     return;
                 }
-                spawn_book_snapshot_fetch(
-                    http, book_sync, sender, instrument, generation, clock, cancel,
-                );
+                if let Some(snap_tx) = snapshot_tx.lock().clone() {
+                    spawn_book_snapshot_fetch(
+                        http, book_sync, snap_tx, instrument, generation, clock, cancel,
+                    );
+                } else {
+                    book_sync.fail_snapshot(instrument_id, generation);
+                }
             });
             Ok(())
         })
@@ -741,6 +810,10 @@ impl DataClient for AsterDataClient {
 
     fn subscribe_bars(&mut self, cmd: SubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
+            anyhow::ensure!(
+                bar_type.aggregation_source() == AggregationSource::External,
+                "Aster klines only support EXTERNAL aggregation source, received {bar_type}"
+            );
             let interval = AsterKlineInterval::try_from_bar_spec(bar_type.spec())?;
             let instrument_id = bar_type.instrument_id();
             if self.instruments.read().get_by_id(&instrument_id).is_none() {
@@ -1080,6 +1153,10 @@ impl DataClient for AsterDataClient {
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
         let bar_type = request.single_bar_type()?;
+        anyhow::ensure!(
+            bar_type.aggregation_source() == AggregationSource::External,
+            "Aster klines only support EXTERNAL aggregation source, received {bar_type}"
+        );
         let interval = AsterKlineInterval::try_from_bar_spec(bar_type.spec())?;
         let instrument_id = bar_type.instrument_id();
         let instrument = self
@@ -1200,9 +1277,9 @@ pub(crate) async fn fetch_filtered_instruments(
 fn spawn_book_snapshot_fetch(
     http: AsterHttpClient,
     book_sync: Arc<AsterBookSync>,
-    sender: EventSender<DataEvent>,
+    snapshot_tx: mpsc::UnboundedSender<CompletedBookSnapshot>,
     instrument: InstrumentAny,
-    mut generation: u64,
+    generation: u64,
     clock: &'static AtomicTime,
     cancel: CancellationToken,
 ) {
@@ -1245,22 +1322,15 @@ fn spawn_book_snapshot_fetch(
                 }
             };
 
-            let outcome = book_sync.apply_snapshot(
-                instrument_id,
+            // Route completed snapshot back to the WS dispatch task so apply_snapshot + snapshot
+            // emission are strictly serialized with live diff handling on the same task.
+            let _ = snapshot_tx.send(CompletedBookSnapshot {
+                instrument,
                 generation,
-                snapshot.last_update_id,
+                last_update_id: snapshot.last_update_id,
                 deltas,
-            );
-            for batch in outcome.emit {
-                send_data(&sender, Data::BookDeltas(Box::new(batch)));
-            }
-
-            match outcome.fetch_snapshot_gen {
-                Some(next_gen) => {
-                    generation = next_gen;
-                }
-                None => return,
-            }
+            });
+            return;
         }
 
         book_sync.fail_snapshot(instrument_id, generation);

@@ -46,9 +46,10 @@ use nautilus_common::{
         DataEvent,
         data::{
             DataResponse, RequestBars, RequestBookDepth, RequestBookSnapshot, RequestFundingRates,
-            RequestTrades, SubscribeBookDeltas, SubscribeBookDepth, SubscribeFundingRates,
-            SubscribeIndexPrices, SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades,
-            UnsubscribeFundingRates, UnsubscribeIndexPrices, UnsubscribeMarkPrices,
+            RequestTrades, SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth,
+            SubscribeFundingRates, SubscribeIndexPrices, SubscribeMarkPrices, SubscribeQuotes,
+            SubscribeTrades, UnsubscribeFundingRates, UnsubscribeIndexPrices,
+            UnsubscribeMarkPrices,
         },
     },
     testing::wait_until_async,
@@ -750,4 +751,118 @@ async fn test_data_client_rest_requests() {
     }
 
     client.disconnect().await.expect("disconnect succeeds");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_client_disconnect_reconnect_preserves_book_sync_and_rejects_bid_bars() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    replace_data_event_sender(tx);
+
+    let state = MockMarketState::new();
+    let addr = start_mock_server(state.clone()).await;
+    let mut client = build_client(addr, vec!["BTCUSDT-PERP.ASTER".to_string()]);
+    client.connect().await.expect("connect succeeds");
+
+    // Non-Last price type bars must be rejected cleanly on both subscribe and request.
+    let bid_bar = BarType::new(
+        btc_perp(),
+        BarSpecification::new(1, BarAggregation::Minute, PriceType::Bid),
+        AggregationSource::External,
+    );
+    assert!(
+        client
+            .subscribe_bars(SubscribeBars::new(
+                bid_bar,
+                Some(ClientId::from("ASTER")),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .is_err()
+    );
+    assert!(
+        client
+            .request_bars(RequestBars::new(
+                bid_bar,
+                None,
+                None,
+                NonZeroUsize::new(10),
+                Some(ClientId::from("ASTER")),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+            ))
+            .is_err()
+    );
+
+    // Subscribe to book deltas, wait for initial snapshot, then disconnect + reconnect.
+    client
+        .subscribe_book_deltas(SubscribeBookDeltas::new(
+            btc_perp(),
+            BookType::L2_MBP,
+            Some(ClientId::from("ASTER")),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            false,
+            None,
+            None,
+        ))
+        .unwrap();
+
+    wait_until_async(
+        || {
+            let state = state.clone();
+            async move { state.depth_calls.load(Ordering::SeqCst) >= 1 }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let before_disconnect = state.depth_calls.load(Ordering::SeqCst);
+    client.disconnect().await.expect("disconnect succeeds");
+    state.depth_last_update_id.store(200, Ordering::SeqCst);
+    client.connect().await.expect("reconnect succeeds");
+
+    wait_until_async(
+        || {
+            let state = state.clone();
+            async move { state.depth_calls.load(Ordering::SeqCst) > before_disconnect }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // Push bridging diff after reconnect and confirm snapshot + diff still synchronize.
+    state.push_ws(&json!({
+        "e": "depthUpdate",
+        "E": 1_736_000_005_000_i64,
+        "T": 1_736_000_005_000_i64,
+        "s": "BTCUSDT",
+        "U": 200,
+        "u": 202,
+        "pu": 199,
+        "b": [["95050.0", "2.000"]],
+        "a": []
+    }));
+
+    let mut saw_post_reconnect_deltas = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !saw_post_reconnect_deltas {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Some(DataEvent::Data(Data::BookDeltas(batch))) =
+            tokio::time::timeout(remaining, rx.recv()).await.unwrap()
+            && batch.deltas.iter().any(|d| d.sequence == 202)
+        {
+            saw_post_reconnect_deltas = true;
+        }
+    }
+
+    // stop() followed by disconnect() must shut down cleanly without leaving transport active.
+    client.stop().expect("stop succeeds");
+    client.disconnect().await.expect("idempotent disconnect");
 }

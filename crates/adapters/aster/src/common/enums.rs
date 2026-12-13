@@ -19,7 +19,9 @@ use std::fmt::Display;
 
 use nautilus_model::{
     data::BarSpecification,
-    enums::{BarAggregation, OrderSide, OrderStatus, OrderType, TimeInForce},
+    enums::{
+        BarAggregation, OrderSide, OrderStatus, OrderType, PriceType, TimeInForce, TriggerType,
+    },
 };
 use serde::{Deserialize, Serialize};
 use strum::{AsRefStr, Display as StrumDisplay, EnumString};
@@ -339,13 +341,43 @@ pub enum AsterKlineInterval {
     Month1,
 }
 
+impl AsterOrderType {
+    /// Returns whether this order type requires trigger semantics (`trigger_type`).
+    #[must_use]
+    pub const fn is_conditional(self) -> bool {
+        matches!(
+            self,
+            Self::Stop
+                | Self::StopMarket
+                | Self::TakeProfit
+                | Self::TakeProfitMarket
+                | Self::TrailingStopMarket
+        )
+    }
+}
+
+/// Converts Aster `workingType` (`MARK_PRICE` / `CONTRACT_PRICE`) to Nautilus [`TriggerType`].
+#[must_use]
+pub fn parse_aster_trigger_type(working_type: Option<&str>) -> TriggerType {
+    match working_type.map(str::trim) {
+        Some("MARK_PRICE") => TriggerType::MarkPrice,
+        _ => TriggerType::LastPrice,
+    }
+}
+
 impl AsterKlineInterval {
     /// Converts a Nautilus [`BarSpecification`] into an Aster kline interval.
     ///
+    /// Aster `/fapi/v1/klines` and `@kline_*` streams publish last-traded prices only.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the bar aggregation or step is not supported by Aster.
+    /// Returns an error if the price type is not `Last`, or if the aggregation/step is unsupported.
     pub fn try_from_bar_spec(spec: BarSpecification) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            spec.price_type == PriceType::Last,
+            "Aster klines only support PriceType::Last, received {spec}"
+        );
         let step = spec.step.get();
         match (spec.aggregation, step) {
             (BarAggregation::Minute, 1) => Ok(Self::Minute1),
@@ -418,5 +450,20 @@ mod tests {
     #[case(AsterOrderType::Unknown, OrderType::Market)]
     fn test_order_type_mapping(#[case] input: AsterOrderType, #[case] expected: OrderType) {
         assert_eq!(OrderType::from(input), expected);
+    }
+
+    #[rstest]
+    fn test_kline_interval_requires_last_price_type() {
+        let last_spec = BarSpecification::new(1, BarAggregation::Minute, PriceType::Last);
+        assert_eq!(
+            AsterKlineInterval::try_from_bar_spec(last_spec).unwrap(),
+            AsterKlineInterval::Minute1
+        );
+
+        let bid_spec = BarSpecification::new(1, BarAggregation::Minute, PriceType::Bid);
+        assert!(AsterKlineInterval::try_from_bar_spec(bid_spec).is_err());
+
+        let mid_spec = BarSpecification::new(1, BarAggregation::Minute, PriceType::Mid);
+        assert!(AsterKlineInterval::try_from_bar_spec(mid_spec).is_err());
     }
 }

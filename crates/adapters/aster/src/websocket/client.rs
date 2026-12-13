@@ -33,6 +33,7 @@ use nautilus_network::{
 };
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
+use ustr::Ustr;
 
 use crate::websocket::{
     error::{AsterWsError, AsterWsResult},
@@ -40,6 +41,7 @@ use crate::websocket::{
 };
 
 const WS_CONTROL_RATE_PER_SEC: u32 = 4;
+const WS_CONTROL_RATE_KEY: &str = "aster_ws_control";
 const WS_SUBSCRIBE_BATCH_SIZE: usize = 32;
 
 /// Public market-data WebSocket client for Aster USD-M streams.
@@ -270,7 +272,7 @@ impl AsterMarketWsClient {
         Ok(())
     }
 
-    /// Disconnects the market WebSocket and aborts the reader task.
+    /// Disconnects the market WebSocket and aborts the reader task (idempotent).
     pub async fn disconnect(&self) {
         self.is_connected.store(false, Ordering::Release);
         let ws = self.inner.lock().take();
@@ -281,6 +283,21 @@ impl AsterMarketWsClient {
         if let Some(handle) = handle {
             handle.abort();
             let _ = handle.await;
+        }
+    }
+
+    /// Initiates non-blocking shutdown of the WebSocket transport and reader task (for sync `stop()`).
+    pub fn stop_nonblocking(&self) {
+        self.is_connected.store(false, Ordering::Release);
+        if let Some(handle) = self.reader_task.lock().take() {
+            handle.abort();
+        }
+        if let Some(ws) = self.inner.lock().take()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            rt.spawn(async move {
+                ws.disconnect().await;
+            });
         }
     }
 
@@ -295,6 +312,7 @@ impl AsterMarketWsClient {
         method: &'static str,
         streams: &[String],
     ) -> AsterWsResult<()> {
+        let rate_keys = [Ustr::from(WS_CONTROL_RATE_KEY)];
         for chunk in streams.chunks(WS_SUBSCRIBE_BATCH_SIZE) {
             let id = next_id.fetch_add(1, Ordering::Relaxed);
             let req = AsterWsControlRequest {
@@ -304,7 +322,7 @@ impl AsterMarketWsClient {
             };
             let payload =
                 serde_json::to_string(&req).map_err(|e| AsterWsError::Parse(e.to_string()))?;
-            ws.send_text(payload, None)
+            ws.send_text(payload, Some(&rate_keys))
                 .await
                 .map_err(|e| AsterWsError::Send(e.to_string()))?;
         }

@@ -225,21 +225,33 @@ pub fn build_order_request(order: &OrderAny, symbol: String) -> anyhow::Result<A
     let quantity = order.quantity().to_string();
 
     match order.order_type() {
-        OrderType::Market => Ok(AsterOrderRequest {
-            symbol,
-            side,
-            order_type: "MARKET",
-            quantity,
-            price: None,
-            time_in_force: None,
-            reduce_only: order.is_reduce_only(),
-            client_order_id,
-        }),
+        OrderType::Market => {
+            anyhow::ensure!(
+                matches!(order.time_in_force(), TimeInForce::Gtc | TimeInForce::Ioc),
+                "Aster supports GTC and IOC for MARKET orders, received {:?}",
+                order.time_in_force(),
+            );
+            Ok(AsterOrderRequest {
+                symbol,
+                side,
+                order_type: "MARKET",
+                quantity,
+                price: None,
+                time_in_force: None,
+                reduce_only: order.is_reduce_only(),
+                client_order_id,
+            })
+        }
         OrderType::Limit => {
             let price = order
                 .price()
                 .ok_or_else(|| anyhow::anyhow!("LIMIT order requires a price"))?;
             let time_in_force = if order.is_post_only() {
+                anyhow::ensure!(
+                    order.time_in_force() == TimeInForce::Gtc,
+                    "Aster post-only (GTX) orders require TimeInForce::Gtc, received {:?}",
+                    order.time_in_force(),
+                );
                 "GTX"
             } else {
                 match order.time_in_force() {
@@ -419,18 +431,53 @@ fn parse_position_snapshot(
     ParsedPositions { reports, clean }
 }
 
-/// Coordinates non-overlapping REST balance refreshes triggered by `ACCOUNT_UPDATE` frames.
+/// Coordinates REST balance refreshes with live WS `ACCOUNT_UPDATE` events.
 ///
-/// Each WS `ACCOUNT_UPDATE` bumps `seq`. If a newer WS update arrives while `GET /fapi/v3/balance`
-/// is in flight, the stale REST snapshot is discarded and re-fetched so a newer zero-wallet or
-/// fill balance is never overwritten by an older REST response.
+/// Each WS `ACCOUNT_UPDATE` bumps `seq`. Both WS zero-wallet emissions and REST publications
+/// serialize their final generation check + emission under `publish_mu` (never held across
+/// `.await`), guaranteeing that an older in-flight REST response can never overwrite a newer WS
+/// balance update.
 #[derive(Debug, Default)]
 struct BalanceRefreshCoordinator {
     seq: AtomicU64,
     in_flight: AtomicBool,
+    publish_mu: Mutex<()>,
 }
 
 impl BalanceRefreshCoordinator {
+    fn publish_ws_zeros(
+        &self,
+        zero_balances: Vec<AccountBalance>,
+        ts_event: UnixNanos,
+        emitter: &ExecutionEventEmitter,
+    ) {
+        let _guard = self.publish_mu.lock();
+        self.seq.fetch_add(1, Ordering::AcqRel);
+        emitter.emit_account_state(zero_balances, Vec::new(), true, ts_event, None);
+    }
+
+    async fn fetch_and_publish(
+        &self,
+        http: &AsterHttpClient,
+        emitter: &ExecutionEventEmitter,
+        clock: &'static AtomicTime,
+    ) -> anyhow::Result<bool> {
+        let observed = self.seq.load(Ordering::Acquire);
+        let raw = http
+            .query_balances()
+            .await
+            .map_err(|e| anyhow::anyhow!("Aster balance query failed: {e}"))?;
+        let balances = parse_account_balances(&raw);
+        let ts_event = clock.get_time_ns();
+
+        let _guard = self.publish_mu.lock();
+        if self.seq.load(Ordering::Acquire) != observed {
+            return Ok(false);
+        }
+        emitter.emit_account_state(balances, Vec::new(), true, ts_event, None);
+        Ok(true)
+    }
+
     fn trigger(
         self: &Arc<Self>,
         http: AsterHttpClient,
@@ -457,19 +504,27 @@ impl BalanceRefreshCoordinator {
                 let observed = coordinator.seq.load(Ordering::Acquire);
                 match http.query_balances().await {
                     Ok(raw) => {
-                        if coordinator.seq.load(Ordering::Acquire) != observed {
-                            // Superseded by a newer WS event while in flight; re-fetch once.
-                            continue;
-                        }
                         let balances = parse_account_balances(&raw);
-                        if !balances.is_empty() {
-                            emitter.emit_account_state(
-                                balances,
-                                Vec::new(),
-                                true,
-                                clock.get_time_ns(),
-                                None,
-                            );
+                        let ts_event = clock.get_time_ns();
+                        let superseded = {
+                            let _guard = coordinator.publish_mu.lock();
+                            if coordinator.seq.load(Ordering::Acquire) == observed {
+                                if !balances.is_empty() {
+                                    emitter.emit_account_state(
+                                        balances,
+                                        Vec::new(),
+                                        true,
+                                        ts_event,
+                                        None,
+                                    );
+                                }
+                                false
+                            } else {
+                                true
+                            }
+                        };
+                        if superseded {
+                            continue;
                         }
                     }
                     Err(e) => {
@@ -608,147 +663,11 @@ impl AsterExecutionClient {
     }
 
     async fn fetch_and_emit_account_state(&self) -> anyhow::Result<()> {
-        let raw = self
-            .http_client
-            .query_balances()
-            .await
-            .map_err(|e| anyhow::anyhow!("Aster balance query failed: {e}"))?;
-        let balances = parse_account_balances(&raw);
-        self.emitter
-            .emit_account_state(balances, Vec::new(), true, self.clock.get_time_ns(), None);
+        let _ = self
+            .balance_refresh
+            .fetch_and_publish(&self.http_client, &self.emitter, self.clock)
+            .await?;
         Ok(())
-    }
-
-    async fn query_all_orders_bounded(
-        &self,
-        symbol: &str,
-        start_ms: i64,
-        end_ms: i64,
-    ) -> anyhow::Result<(Vec<AsterOrder>, bool)> {
-        let mut collected = Vec::new();
-        let mut seen_ids = AHashSet::new();
-        let mut complete = true;
-        let mut pages = 0_usize;
-        let mut window_start = start_ms;
-
-        while window_start <= end_ms {
-            let window_end = window_start
-                .saturating_add(ASTER_HISTORY_MAX_INTERVAL_MS)
-                .min(end_ms);
-            let mut cursor_start = window_start;
-
-            loop {
-                if pages >= MAX_HISTORY_PAGES_PER_SYMBOL {
-                    complete = false;
-                    return Ok((collected, complete));
-                }
-                pages += 1;
-
-                let batch = self
-                    .http_client
-                    .query_all_orders(
-                        symbol,
-                        Some(cursor_start),
-                        Some(window_end),
-                        None,
-                        Some(ASTER_HISTORY_PAGE_LIMIT),
-                    )
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Aster allOrders failed for {symbol}: {e}"))?;
-
-                let batch_len = batch.len();
-                let mut max_time = cursor_start;
-                for order in batch {
-                    if let Some(ts) = order.time.or(order.update_time) {
-                        max_time = max_time.max(ts);
-                    }
-                    if seen_ids.insert(order.order_id) {
-                        collected.push(order);
-                    }
-                }
-
-                if batch_len < ASTER_HISTORY_PAGE_LIMIT as usize {
-                    break;
-                }
-                if max_time <= cursor_start {
-                    complete = false;
-                    break;
-                }
-                cursor_start = max_time;
-            }
-
-            if window_end >= end_ms {
-                break;
-            }
-            window_start = window_end.saturating_add(1);
-        }
-
-        Ok((collected, complete))
-    }
-
-    async fn query_user_trades_bounded(
-        &self,
-        symbol: &str,
-        start_ms: i64,
-        end_ms: i64,
-    ) -> anyhow::Result<(Vec<crate::http::models::AsterUserTrade>, bool)> {
-        let mut collected = Vec::new();
-        let mut seen_ids = AHashSet::new();
-        let mut complete = true;
-        let mut pages = 0_usize;
-        let mut window_start = start_ms;
-
-        while window_start <= end_ms {
-            let window_end = window_start
-                .saturating_add(ASTER_HISTORY_MAX_INTERVAL_MS)
-                .min(end_ms);
-            let mut cursor_start = window_start;
-
-            loop {
-                if pages >= MAX_HISTORY_PAGES_PER_SYMBOL {
-                    complete = false;
-                    return Ok((collected, complete));
-                }
-                pages += 1;
-
-                let batch = self
-                    .http_client
-                    .query_user_trades(
-                        symbol,
-                        Some(cursor_start),
-                        Some(window_end),
-                        None,
-                        Some(ASTER_HISTORY_PAGE_LIMIT),
-                    )
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Aster userTrades failed for {symbol}: {e}"))?;
-
-                let batch_len = batch.len();
-                let mut max_time = cursor_start;
-                for trade in batch {
-                    max_time = max_time.max(trade.time);
-                    if seen_ids.insert(trade.id) {
-                        collected.push(trade);
-                    }
-                }
-
-                if batch_len < ASTER_HISTORY_PAGE_LIMIT as usize {
-                    break;
-                }
-                if max_time <= cursor_start {
-                    complete = false;
-                    break;
-                }
-                cursor_start = max_time;
-            }
-
-            if window_end >= end_ms {
-                break;
-            }
-            window_start = window_end.saturating_add(1);
-        }
-
-        Ok((collected, complete))
     }
 
     async fn build_order_status_reports_with_completeness(
@@ -764,31 +683,53 @@ impl AsterExecutionClient {
             .end
             .map_or(now_ms, |ts| (ts.as_u64() / 1_000_000) as i64);
 
-        let mut complete = true;
-        let orders = if cmd.open_only {
-            let symbol = cmd.instrument_id.map(|id| format_aster_symbol(&id));
-            self.http_client
-                .query_open_orders(symbol.as_deref())
-                .await
-                .map_err(|e| anyhow::anyhow!("Aster openOrders query failed: {e}"))?
-        } else {
-            let symbols = match cmd.instrument_id {
-                Some(id) => vec![format_aster_symbol(&id)],
-                None => self.instruments.read().symbols(),
-            };
-            let mut all = Vec::new();
-            for symbol in symbols {
-                let (mut batch, sym_complete) = self
-                    .query_all_orders_bounded(&symbol, start_ms, end_ms)
-                    .await?;
-                complete &= sym_complete;
-                all.append(&mut batch);
+        let target_symbols: Vec<String> = match cmd.instrument_id {
+            Some(id) => {
+                let Some((symbol, _)) = self.instruments.read().context_by_id(&id) else {
+                    anyhow::bail!("Aster instrument {id} is not loaded");
+                };
+                vec![symbol]
             }
-            all
+            None => self.instruments.read().symbols(),
         };
 
-        let mut reports = Vec::with_capacity(orders.len());
-        for order in &orders {
+        let mut complete = true;
+        let mut by_order_id: AHashMap<i64, AsterOrder> = AHashMap::new();
+
+        if cmd.open_only {
+            let symbol = cmd.instrument_id.map(|_| target_symbols[0].as_str());
+            let open_orders = self
+                .http_client
+                .query_open_orders(symbol)
+                .await
+                .map_err(|e| anyhow::anyhow!("Aster openOrders query failed: {e}"))?;
+            for order in open_orders {
+                by_order_id.insert(order.order_id, order);
+            }
+        } else {
+            for symbol in &target_symbols {
+                let (batch, sym_complete) =
+                    fetch_all_orders_window(&self.http_client, symbol, start_ms, end_ms).await?;
+                complete &= sym_complete;
+                for order in batch {
+                    by_order_id.insert(order.order_id, order);
+                }
+            }
+            // Always merge currently open orders so older resting GTC orders placed before
+            // `start_ms` are never invisible during startup or bounded history reconciliation.
+            let open_symbol = cmd.instrument_id.map(|_| target_symbols[0].as_str());
+            let open_orders = self
+                .http_client
+                .query_open_orders(open_symbol)
+                .await
+                .map_err(|e| anyhow::anyhow!("Aster openOrders query failed: {e}"))?;
+            for order in open_orders {
+                by_order_id.insert(order.order_id, order);
+            }
+        }
+
+        let mut reports = Vec::with_capacity(by_order_id.len());
+        for order in by_order_id.values() {
             let Some(ctx) = self.instruments.read().context_by_symbol(&order.symbol) else {
                 continue;
             };
@@ -820,7 +761,12 @@ impl AsterExecutionClient {
             .map_or(now_ms, |ts| (ts.as_u64() / 1_000_000) as i64);
 
         let symbols = match cmd.instrument_id {
-            Some(id) => vec![format_aster_symbol(&id)],
+            Some(id) => {
+                let Some((symbol, _)) = self.instruments.read().context_by_id(&id) else {
+                    anyhow::bail!("Aster instrument {id} is not loaded");
+                };
+                vec![symbol]
+            }
             None => self.instruments.read().symbols(),
         };
 
@@ -834,9 +780,8 @@ impl AsterExecutionClient {
             else {
                 continue;
             };
-            let (trades, sym_complete) = self
-                .query_user_trades_bounded(&symbol, start_ms, end_ms)
-                .await?;
+            let (trades, sym_complete) =
+                fetch_user_trades_window(&self.http_client, &symbol, start_ms, end_ms).await?;
             complete &= sym_complete;
 
             for trade in &trades {
@@ -865,14 +810,12 @@ impl AsterExecutionClient {
         cmd: &GeneratePositionStatusReports,
     ) -> anyhow::Result<ParsedPositions> {
         let scope: Vec<InstrumentAny> = match cmd.instrument_id {
-            Some(id) => self
-                .instruments
-                .read()
-                .by_id
-                .get(&id)
-                .cloned()
-                .into_iter()
-                .collect(),
+            Some(id) => {
+                let Some(inst) = self.instruments.read().by_id.get(&id).cloned() else {
+                    anyhow::bail!("Aster instrument {id} is not loaded");
+                };
+                vec![inst]
+            }
             None => self.instruments.read().all(),
         };
         if scope.is_empty() {
@@ -889,13 +832,19 @@ impl AsterExecutionClient {
             .await
             .map_err(|e| anyhow::anyhow!("Aster positionRisk query failed: {e}"))?;
 
-        Ok(parse_position_snapshot(
+        let parsed = parse_position_snapshot(
             &raw,
             &scope,
             self.core.account_id,
             self.clock.get_time_ns(),
             true,
-        ))
+        );
+        anyhow::ensure!(
+            parsed.clean,
+            "Aster positionRisk returned unparseable in-scope position rows; refusing partial \
+             snapshot that could trigger synthetic flat closures"
+        );
+        Ok(parsed)
     }
 }
 
@@ -1061,30 +1010,34 @@ impl ExecutionClient for AsterExecutionClient {
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
-        if self.core.is_disconnected() {
-            return Ok(());
+        let was_connected = self.core.is_connected();
+        if was_connected {
+            log::info!(
+                "Disconnecting Aster execution client {}",
+                self.core.client_id
+            );
         }
-
-        log::info!(
-            "Disconnecting Aster execution client {}",
-            self.core.client_id
-        );
         self.cancellation_token.cancel();
         let handles: Vec<_> = self.tasks.lock().drain(..).collect();
+        let had_tasks = !handles.is_empty();
         for handle in handles {
             handle.abort();
             let _ = handle.await;
         }
 
-        if let Err(e) = self.http_client.close_listen_key().await {
+        if (was_connected || had_tasks)
+            && let Err(e) = self.http_client.close_listen_key().await
+        {
             log::debug!("Aster listen key close failed during disconnect: {e}");
         }
 
         self.core.set_disconnected();
-        log::info!(
-            "Aster execution client disconnected: {}",
-            self.core.client_id
-        );
+        if was_connected {
+            log::info!(
+                "Aster execution client disconnected: {}",
+                self.core.client_id
+            );
+        }
         Ok(())
     }
 
@@ -1341,21 +1294,15 @@ impl ExecutionClient for AsterExecutionClient {
     fn query_account(&self, _cmd: QueryAccount) -> anyhow::Result<()> {
         let http = self.http_client.clone();
         let emitter = self.emitter.clone();
+        let balance_refresh = Arc::clone(&self.balance_refresh);
         let clock = self.clock;
 
         self.spawn_task(async move {
-            match http.query_balances().await {
-                Ok(raw) => {
-                    let balances = parse_account_balances(&raw);
-                    emitter.emit_account_state(
-                        balances,
-                        Vec::new(),
-                        true,
-                        clock.get_time_ns(),
-                        None,
-                    );
-                }
-                Err(e) => log::error!("Aster query_account failed: {e}"),
+            if let Err(e) = balance_refresh
+                .fetch_and_publish(&http, &emitter, clock)
+                .await
+            {
+                log::error!("Aster query_account failed: {e}");
             }
         });
 
@@ -1414,7 +1361,7 @@ impl ExecutionClient for AsterExecutionClient {
             anyhow::anyhow!("Aster generate_order_status_report requires an instrument_id")
         })?;
         let Some((symbol, ctx)) = self.instruments.read().context_by_id(&instrument_id) else {
-            return Ok(None);
+            anyhow::bail!("Aster instrument {instrument_id} is not loaded");
         };
 
         let venue_order_id = cmd
@@ -1481,23 +1428,25 @@ impl ExecutionClient for AsterExecutionClient {
         lookback_mins: Option<u64>,
     ) -> anyhow::Result<Option<ExecutionMassStatus>> {
         let ts_init = self.clock.get_time_ns();
-        let start = lookback_mins
-            .map(DurationNanos::try_from_mins)
-            .transpose()?
-            .map(|lookback| ts_init.saturating_sub(lookback));
+        let effective_start = match lookback_mins {
+            Some(mins) => ts_init.saturating_sub(DurationNanos::try_from_mins(mins)?),
+            None => ts_init.saturating_sub(DurationNanos::from_millis(
+                DEFAULT_REPORT_LOOKBACK_MS as u64,
+            )),
+        };
 
         let order_cmd = GenerateOrderStatusReportsBuilder::default()
             .ts_init(ts_init)
             .open_only(false)
-            .start(start)
+            .start(Some(effective_start))
             .build()?;
         let fill_cmd = GenerateFillReportsBuilder::default()
             .ts_init(ts_init)
-            .start(start)
+            .start(Some(effective_start))
             .build()?;
         let position_cmd = GeneratePositionStatusReportsBuilder::default()
             .ts_init(ts_init)
-            .start(start)
+            .start(Some(effective_start))
             .build()?;
 
         let (
@@ -1513,8 +1462,9 @@ impl ExecutionClient for AsterExecutionClient {
         let position_reports = parsed_positions.reports;
         let mut reports_complete = orders_complete && fills_complete && parsed_positions.clean;
 
-        // A GTC order placed before `start` can fill inside `[start, now]`. Fetch missing parent
-        // orders referenced by `fill_reports` so the execution manager never drops them as orphans.
+        // A GTC order placed before `effective_start` can fill inside `[effective_start, now]`.
+        // Fetch missing parent orders referenced by `fill_reports` so the execution manager never
+        // drops them as orphans.
         let mut present_order_ids: AHashSet<VenueOrderId> =
             order_reports.iter().map(|r| r.venue_order_id).collect();
         let mut missing_parents: Vec<(InstrumentId, VenueOrderId)> = Vec::new();
@@ -1526,9 +1476,11 @@ impl ExecutionClient for AsterExecutionClient {
 
         for (instrument_id, venue_order_id) in missing_parents {
             let Some((symbol, ctx)) = self.instruments.read().context_by_id(&instrument_id) else {
+                reports_complete = false;
                 continue;
             };
             let Some(order_id) = venue_order_id.as_str().parse::<i64>().ok() else {
+                reports_complete = false;
                 continue;
             };
             match self
@@ -1567,13 +1519,130 @@ impl ExecutionClient for AsterExecutionClient {
         mass_status.add_order_reports(order_reports);
         mass_status.add_fill_reports(fill_reports);
         mass_status.add_position_reports(position_reports);
-
-        if let Some(window_start) = start {
-            mass_status.set_report_window(Some(window_start), reports_complete);
-        }
+        mass_status.set_report_window(Some(effective_start), reports_complete);
 
         Ok(Some(mass_status))
     }
+}
+
+fn build_initial_time_windows(start_ms: i64, end_ms: i64) -> Vec<(i64, i64)> {
+    let mut windows = Vec::new();
+    let mut cursor = start_ms;
+    while cursor <= end_ms {
+        let win_end = cursor
+            .saturating_add(ASTER_HISTORY_MAX_INTERVAL_MS)
+            .min(end_ms);
+        windows.push((cursor, win_end));
+        if win_end >= end_ms {
+            break;
+        }
+        cursor = win_end.saturating_add(1);
+    }
+    // Reverse so popping from the stack walks chronologically from oldest to newest.
+    windows.reverse();
+    windows
+}
+
+/// Fetches Aster order history across `[start_ms, end_ms]` using bounded time-window bisection.
+///
+/// Bisecting any full page (`len >= limit`) works regardless of whether the venue orders rows
+/// ascending or newest-first, deduplicates by `order_id`, and returns `complete = false` if a
+/// single millisecond exceeds `limit` or the page cap is reached.
+async fn fetch_all_orders_window(
+    http: &AsterHttpClient,
+    symbol: &str,
+    start_ms: i64,
+    end_ms: i64,
+) -> anyhow::Result<(Vec<AsterOrder>, bool)> {
+    let mut by_id: AHashMap<i64, AsterOrder> = AHashMap::new();
+    let mut stack = build_initial_time_windows(start_ms, end_ms);
+    let mut complete = true;
+    let mut pages = 0_usize;
+
+    while let Some((win_start, win_end)) = stack.pop() {
+        if pages >= MAX_HISTORY_PAGES_PER_SYMBOL {
+            complete = false;
+            break;
+        }
+        pages += 1;
+
+        let batch = http
+            .query_all_orders(
+                symbol,
+                Some(win_start),
+                Some(win_end),
+                None,
+                Some(ASTER_HISTORY_PAGE_LIMIT),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("Aster allOrders failed for {symbol}: {e}"))?;
+
+        let full_page = batch.len() >= ASTER_HISTORY_PAGE_LIMIT as usize;
+        for order in batch {
+            by_id.insert(order.order_id, order);
+        }
+
+        if full_page {
+            if win_end > win_start {
+                let mid = win_start + (win_end - win_start) / 2;
+                stack.push((mid.saturating_add(1), win_end));
+                stack.push((win_start, mid));
+            } else {
+                complete = false;
+            }
+        }
+    }
+
+    Ok((by_id.into_values().collect(), complete))
+}
+
+/// Fetches Aster user trade history across `[start_ms, end_ms]` using bounded window bisection.
+async fn fetch_user_trades_window(
+    http: &AsterHttpClient,
+    symbol: &str,
+    start_ms: i64,
+    end_ms: i64,
+) -> anyhow::Result<(Vec<crate::http::models::AsterUserTrade>, bool)> {
+    let mut by_id: AHashMap<i64, crate::http::models::AsterUserTrade> = AHashMap::new();
+    let mut stack = build_initial_time_windows(start_ms, end_ms);
+    let mut complete = true;
+    let mut pages = 0_usize;
+
+    while let Some((win_start, win_end)) = stack.pop() {
+        if pages >= MAX_HISTORY_PAGES_PER_SYMBOL {
+            complete = false;
+            break;
+        }
+        pages += 1;
+
+        let batch = http
+            .query_user_trades(
+                symbol,
+                Some(win_start),
+                Some(win_end),
+                None,
+                Some(ASTER_HISTORY_PAGE_LIMIT),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("Aster userTrades failed for {symbol}: {e}"))?;
+
+        let full_page = batch.len() >= ASTER_HISTORY_PAGE_LIMIT as usize;
+        for trade in batch {
+            by_id.insert(trade.id, trade);
+        }
+
+        if full_page {
+            if win_end > win_start {
+                let mid = win_start + (win_end - win_start) / 2;
+                stack.push((mid.saturating_add(1), win_end));
+                stack.push((win_start, mid));
+            } else {
+                complete = false;
+            }
+        }
+    }
+
+    Ok((by_id.into_values().collect(), complete))
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1591,13 +1660,15 @@ async fn run_user_stream_loop(
 ) {
     let mut session = Some(initial_session);
     let mut backoff_secs = RECONNECT_BACKOFF_INITIAL_SECS;
+    let mut outage_started_ms: Option<i64> = None;
 
     loop {
         let Some(mut active_session) = session.take() else {
             if cancel.is_cancelled() {
                 break;
             }
-            let drop_ms = (clock.get_time_ns().as_u64() / 1_000_000) as i64;
+            let drop_ms = *outage_started_ms
+                .get_or_insert_with(|| (clock.get_time_ns().as_u64() / 1_000_000) as i64);
 
             tokio::select! {
                 () = cancel.cancelled() => break,
@@ -1612,12 +1683,14 @@ async fn run_user_stream_loop(
                         &http,
                         &emitter,
                         &instruments,
+                        &balance_refresh,
                         account_id,
                         treat_expired_as_canceled,
                         drop_ms.saturating_sub(RECONNECT_TRADE_OVERLAP_MS),
                         clock,
                     )
                     .await;
+                    outage_started_ms = None;
                     session = Some(new_session);
                 }
                 Err(e) => {
@@ -1722,14 +1795,7 @@ async fn run_user_stream_loop(
                             }
 
                             if !zero_balances.is_empty() {
-                                balance_refresh.seq.fetch_add(1, Ordering::AcqRel);
-                                emitter.emit_account_state(
-                                    zero_balances,
-                                    Vec::new(),
-                                    true,
-                                    ts_event,
-                                    None,
-                                );
+                                balance_refresh.publish_ws_zeros(zero_balances, ts_event, &emitter);
                             }
                             if needs_rest_refresh {
                                 balance_refresh.trigger(
@@ -1750,6 +1816,9 @@ async fn run_user_stream_loop(
                         Some(AsterUserWsMessage::AccountConfigUpdate) => {}
                         Some(AsterUserWsMessage::ListenKeyExpired) => {
                             log::warn!("Aster user data listenKeyExpired; reconnecting with fresh key");
+                            outage_started_ms.get_or_insert_with(|| {
+                                (clock.get_time_ns().as_u64() / 1_000_000) as i64
+                            });
                             break;
                         }
                         Some(AsterUserWsMessage::Error { code, msg }) => {
@@ -1757,6 +1826,9 @@ async fn run_user_stream_loop(
                         }
                         None => {
                             log::warn!("Aster user data stream closed; reconnecting");
+                            outage_started_ms.get_or_insert_with(|| {
+                                (clock.get_time_ns().as_u64() / 1_000_000) as i64
+                            });
                             break;
                         }
                     }
@@ -1772,36 +1844,103 @@ async fn run_user_stream_loop(
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn reconcile_after_reconnect(
     http: &AsterHttpClient,
     emitter: &ExecutionEventEmitter,
     instruments: &Arc<RwLock<InstrumentIndex>>,
+    balance_refresh: &BalanceRefreshCoordinator,
     account_id: AccountId,
     treat_expired_as_canceled: bool,
     since_ms: i64,
     clock: &'static AtomicTime,
 ) {
     let ts_init = clock.get_time_ns();
+    let now_ms = (ts_init.as_u64() / 1_000_000) as i64;
 
-    if let Ok(raw_balances) = http.query_balances().await {
-        let balances = parse_account_balances(&raw_balances);
-        emitter.emit_account_state(balances, Vec::new(), true, ts_init, None);
+    if let Err(e) = balance_refresh
+        .fetch_and_publish(http, emitter, clock)
+        .await
+    {
+        log::warn!("Aster reconnect balance refresh failed: {e}");
     }
 
-    if let Ok(open_orders) = http.query_open_orders(None).await {
-        for order in &open_orders {
-            if let Some(ctx) = instruments.read().context_by_symbol(&order.symbol)
-                && let Ok(report) = order.to_order_status_report(
-                    account_id,
-                    ctx.instrument_id,
-                    ctx.price_precision,
-                    ctx.size_precision,
-                    treat_expired_as_canceled,
-                    ts_init,
-                )
-            {
-                emitter.send_order_status_report(report);
+    let mut orders_by_id: AHashMap<i64, AsterOrder> = AHashMap::new();
+    let symbols = instruments.read().symbols();
+    for symbol in &symbols {
+        match fetch_all_orders_window(http, symbol, since_ms, now_ms).await {
+            Ok((orders, _)) => {
+                for order in orders {
+                    orders_by_id.insert(order.order_id, order);
+                }
             }
+            Err(e) => log::warn!("Aster reconnect allOrders sweep failed for {symbol}: {e}"),
+        }
+    }
+    if let Ok(open_orders) = http.query_open_orders(None).await {
+        for order in open_orders {
+            orders_by_id.insert(order.order_id, order);
+        }
+    }
+
+    let mut fills_by_order: AHashMap<i64, Vec<FillReport>> = AHashMap::new();
+    let mut missing_parent_symbols: AHashMap<i64, String> = AHashMap::new();
+    for symbol in &symbols {
+        let Some(ctx) = instruments.read().context_by_symbol(&Ustr::from(symbol)) else {
+            continue;
+        };
+        match fetch_user_trades_window(http, symbol, since_ms, now_ms).await {
+            Ok((trades, _)) => {
+                for trade in &trades {
+                    if let Ok(fill) = trade.to_fill_report(
+                        account_id,
+                        ctx.instrument_id,
+                        ctx.price_precision,
+                        ctx.size_precision,
+                        ctx.settlement_currency,
+                        ts_init,
+                    ) {
+                        if !orders_by_id.contains_key(&trade.order_id) {
+                            missing_parent_symbols.insert(trade.order_id, symbol.clone());
+                        }
+                        fills_by_order.entry(trade.order_id).or_default().push(fill);
+                    }
+                }
+            }
+            Err(e) => log::warn!("Aster reconnect userTrades sweep failed for {symbol}: {e}"),
+        }
+    }
+
+    for (order_id, symbol) in missing_parent_symbols {
+        if let Ok(parent) = http.query_order(&symbol, Some(order_id), None).await {
+            orders_by_id.insert(parent.order_id, parent);
+        }
+    }
+
+    for (order_id, order) in &orders_by_id {
+        let Some(ctx) = instruments.read().context_by_symbol(&order.symbol) else {
+            continue;
+        };
+        let Ok(report) = order.to_order_status_report(
+            account_id,
+            ctx.instrument_id,
+            ctx.price_precision,
+            ctx.size_precision,
+            treat_expired_as_canceled,
+            ts_init,
+        ) else {
+            continue;
+        };
+        if let Some(fills) = fills_by_order.remove(order_id) {
+            emitter.send_order_with_fills(report, fills);
+        } else {
+            emitter.send_order_status_report(report);
+        }
+    }
+
+    for fills in fills_by_order.into_values() {
+        for fill in fills {
+            emitter.send_fill_report(fill);
         }
     }
 
@@ -1810,38 +1949,14 @@ async fn reconcile_after_reconnect(
         && let Ok(positions) = http.query_position_risk(None).await
     {
         let parsed = parse_position_snapshot(&positions, &scope, account_id, ts_init, true);
-        for report in parsed.reports {
-            emitter.send_position_report(report);
-        }
-    }
-
-    let symbols = instruments.read().symbols();
-    for symbol in symbols {
-        let Some(ctx) = instruments.read().context_by_symbol(&Ustr::from(&symbol)) else {
-            continue;
-        };
-        if let Ok(trades) = http
-            .query_user_trades(
-                &symbol,
-                Some(since_ms),
-                None,
-                None,
-                Some(ASTER_HISTORY_PAGE_LIMIT),
-            )
-            .await
-        {
-            for trade in &trades {
-                if let Ok(fill) = trade.to_fill_report(
-                    account_id,
-                    ctx.instrument_id,
-                    ctx.price_precision,
-                    ctx.size_precision,
-                    ctx.settlement_currency,
-                    ts_init,
-                ) {
-                    emitter.send_fill_report(fill);
-                }
+        if parsed.clean {
+            for report in parsed.reports {
+                emitter.send_position_report(report);
             }
+        } else {
+            log::warn!(
+                "Skipping Aster reconnect position publication due to unparseable in-scope rows"
+            );
         }
     }
 }
@@ -1917,5 +2032,27 @@ mod tests {
         assert_eq!(parsed[0].free.as_decimal(), parsed[0].total.as_decimal());
         assert_eq!(parsed[1].currency.code.as_str(), "AFEE");
         assert!(parsed[1].total.is_zero());
+    }
+
+    #[rstest]
+    fn test_build_order_rejects_unsupported_tif_for_market_and_post_only() {
+        let market_fok = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(InstrumentId::from("BTCUSDT-PERP.ASTER"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("0.010"))
+            .time_in_force(TimeInForce::Fok)
+            .build();
+        assert!(build_order_request(&market_fok, "BTCUSDT".to_string()).is_err());
+
+        let post_only_gtd = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(InstrumentId::from("BTCUSDT-PERP.ASTER"))
+            .side(OrderSide::Buy)
+            .price(Price::from("50000.00"))
+            .quantity(Quantity::from("0.010"))
+            .post_only(true)
+            .time_in_force(TimeInForce::Gtd)
+            .expire_time(UnixNanos::from(1_800_000_000_000_000_000_u64))
+            .build();
+        assert!(build_order_request(&post_only_gtd, "BTCUSDT".to_string()).is_err());
     }
 }

@@ -314,6 +314,15 @@ pub struct AsterOrderUpdateData {
     /// Position side.
     #[serde(rename = "ps", default)]
     pub position_side: Option<AsterPositionSide>,
+    /// Stop working type (`CONTRACT_PRICE` or `MARK_PRICE`).
+    #[serde(rename = "wt", default)]
+    pub working_type: Option<String>,
+    /// Activation price for `TRAILING_STOP_MARKET` orders.
+    #[serde(rename = "AP", default)]
+    pub activate_price: Option<String>,
+    /// Callback rate in percent for `TRAILING_STOP_MARKET` orders.
+    #[serde(rename = "cr", default)]
+    pub callback_rate: Option<String>,
 }
 
 /// Private user-data account update (`ACCOUNT_UPDATE`).
