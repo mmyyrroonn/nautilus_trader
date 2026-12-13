@@ -3,6 +3,7 @@
 
 from . import aperiodic
 from . import architect_ax
+from . import arcus
 from . import betfair
 from . import binance
 from . import blockchain
@@ -28,6 +29,7 @@ from . import tardis
 __all__ = [
     "aperiodic",
     "architect_ax",
+    "arcus",
     "betfair",
     "binance",
     "blockchain",

@@ -5549,6 +5549,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "nautilus-arcus"
+version = "0.70.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "async-trait",
+ "axum",
+ "codspeed-criterion-compat",
+ "ed25519-dalek",
+ "futures-util",
+ "indexmap 2.14.2",
+ "jiff 0.2.46",
+ "log",
+ "nautilus-common",
+ "nautilus-core",
+ "nautilus-execution",
+ "nautilus-live",
+ "nautilus-model",
+ "nautilus-network",
+ "nautilus-system",
+ "parking_lot 0.13.0",
+ "pyo3",
+ "pyo3-stub-gen",
+ "rstest",
+ "rust_decimal",
+ "rust_decimal_macros",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "url",
+ "ustr",
+ "zeroize",
+]
+
+[[package]]
 name = "nautilus-backtest"
 version = "0.70.0"
 dependencies = [
@@ -6995,6 +7034,7 @@ dependencies = [
  "nautilus-analysis",
  "nautilus-aperiodic",
  "nautilus-architect-ax",
+ "nautilus-arcus",
  "nautilus-backtest",
  "nautilus-betfair",
  "nautilus-binance",
