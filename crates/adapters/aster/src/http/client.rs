@@ -487,7 +487,7 @@ impl AsterHttpClient {
             .invocation(
                 path,
                 operation,
-                AsterHttpError::is_retryable_transport,
+                AsterHttpError::is_retryable_signed_get,
                 |e| AsterHttpError::NetworkError(format!("GET {path} retry failed: {e}")),
             )
             .execute();

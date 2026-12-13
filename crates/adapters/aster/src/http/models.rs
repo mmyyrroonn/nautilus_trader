@@ -20,7 +20,7 @@
 
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    enums::{LiquiditySide, OrderSide, OrderType, TrailingOffsetType},
+    enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TrailingOffsetType},
     identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
     reports::{FillReport, OrderStatusReport},
     types::{Currency, Money},
@@ -31,6 +31,7 @@ use serde_json::Value;
 use ustr::Ustr;
 
 use crate::common::{
+    consts::ASTER_POST_ONLY_REJECT_REASON,
     currency::resolve_currency,
     enums::{
         AsterMarginType, AsterOrderStatus, AsterOrderType, AsterPositionSide, AsterSide,
@@ -403,6 +404,28 @@ impl AsterOrder {
             Some(ClientOrderId::new_checked(&self.client_order_id)?)
         };
 
+        let orig_qty = parse_quantity(&self.orig_qty, size_precision, "origQty")?;
+        let exact_filled_qty = parse_decimal(&self.executed_qty, "executedQty")?;
+        let filled_qty = parse_quantity(&self.executed_qty, size_precision, "executedQty")?;
+        // Aster expires crossed post-only (`GTX`) orders immediately at the matching engine with
+        // `status="EXPIRED"`, exact `executedQty="0"`, and `updateTime` within +/- 50ms of order
+        // creation (matching engine stamps 50ms ticks while gateway stamps wall-clock `time`).
+        // Map strictly corroborated cases to `Rejected` so reconciliation emits
+        // `OrderRejected(due_post_only=true)`.
+        let immediate_gtx_reject = self.time_in_force == AsterTimeInForce::Gtx
+            && self.status == AsterOrderStatus::Expired
+            && exact_filled_qty.is_zero()
+            && matches!(
+                (self.time, self.update_time),
+                (Some(created), Some(updated))
+                    if created > 0 && updated > 0 && updated.abs_diff(created) <= 50
+            );
+        let order_status = if immediate_gtx_reject {
+            OrderStatus::Rejected
+        } else {
+            self.status.to_nautilus(treat_expired_as_canceled)
+        };
+
         let mut report = OrderStatusReport::new(
             account_id,
             instrument_id,
@@ -411,9 +434,9 @@ impl AsterOrder {
             Some(OrderSide::from(self.side)),
             OrderType::from(self.order_type),
             self.time_in_force.to_nautilus(),
-            self.status.to_nautilus(treat_expired_as_canceled),
-            parse_quantity(&self.orig_qty, size_precision, "origQty")?,
-            parse_quantity(&self.executed_qty, size_precision, "executedQty")?,
+            order_status,
+            orig_qty,
+            filled_qty,
             ts_accepted,
             ts_last,
             ts_init,
@@ -423,6 +446,9 @@ impl AsterOrder {
         report.price = Some(parse_price(&self.price, price_precision, "price")?);
         report.post_only = self.is_post_only();
         report.reduce_only = self.reduce_only.unwrap_or(false);
+        if immediate_gtx_reject {
+            report.cancel_reason = Some(ASTER_POST_ONLY_REJECT_REASON.to_string());
+        }
 
         if self.order_type == AsterOrderType::TrailingStopMarket {
             // Aster documents that `stopPrice` is ignored on TRAILING_STOP_MARKET orders;
@@ -918,5 +944,119 @@ mod tests {
             Some(TrailingOffsetType::BasisPoints)
         );
         assert_eq!(report.trailing_offset, Some(Decimal::from(30)));
+    }
+
+    #[rstest]
+    fn test_crossed_gtx_rest_order_maps_to_post_only_rejection() {
+        // Sanitized mainnet GET /fapi/v3/order response for a crossed LIMIT GTX BUY order.
+        let crossed_raw = r#"{
+            "orderId": 3253013199,
+            "symbol": "DOGEUSDT",
+            "status": "EXPIRED",
+            "clientOrderId": "qa-crossed-gtx-001",
+            "price": "0.092000",
+            "avgPrice": "0.000000",
+            "origQty": "130",
+            "executedQty": "0",
+            "cumQuote": "0",
+            "timeInForce": "GTX",
+            "type": "LIMIT",
+            "reduceOnly": false,
+            "side": "BUY",
+            "positionSide": "BOTH",
+            "stopPrice": "0",
+            "workingType": "CONTRACT_PRICE",
+            "origType": "LIMIT",
+            "time": 1797159344568,
+            "updateTime": 1797159344550
+        }"#;
+        let crossed: AsterOrder = serde_json::from_str(crossed_raw).unwrap();
+        let doge_id = InstrumentId::from("DOGEUSDT-PERP.ASTER");
+
+        for treat_expired_as_canceled in [true, false] {
+            let report = crossed
+                .to_order_status_report(
+                    account_id(),
+                    doge_id,
+                    6,
+                    0,
+                    treat_expired_as_canceled,
+                    UnixNanos::from(100),
+                )
+                .unwrap();
+            assert_eq!(report.order_status, OrderStatus::Rejected);
+            assert!(report.post_only);
+            assert_eq!(
+                report.cancel_reason.as_deref(),
+                Some(ASTER_POST_ONLY_REJECT_REASON)
+            );
+        }
+
+        // Negative cases must NOT be misclassified as post-only rejections.
+        let mut rpi = crossed.clone();
+        rpi.time_in_force = AsterTimeInForce::Rpi;
+        let rpi_report = rpi
+            .to_order_status_report(account_id(), doge_id, 6, 0, true, UnixNanos::from(100))
+            .unwrap();
+        assert_eq!(rpi_report.order_status, OrderStatus::Canceled);
+        assert_eq!(rpi_report.cancel_reason, None);
+
+        let mut stp = crossed.clone();
+        stp.status = AsterOrderStatus::ExpiredInMatch;
+        let stp_report = stp
+            .to_order_status_report(account_id(), doge_id, 6, 0, true, UnixNanos::from(100))
+            .unwrap();
+        assert_eq!(stp_report.order_status, OrderStatus::Canceled);
+        assert_eq!(stp_report.cancel_reason, None);
+
+        let mut partial = crossed.clone();
+        partial.executed_qty = "10".to_string();
+        let partial_report = partial
+            .to_order_status_report(account_id(), doge_id, 6, 0, true, UnixNanos::from(100))
+            .unwrap();
+        assert_eq!(partial_report.order_status, OrderStatus::Canceled);
+        assert_eq!(partial_report.cancel_reason, None);
+
+        // Sub-precision non-zero executedQty must NOT round to zero and pass as post-only reject.
+        let mut sub_prec_partial = crossed.clone();
+        sub_prec_partial.executed_qty = "0.0004".to_string();
+        let sub_prec_report = sub_prec_partial
+            .to_order_status_report(account_id(), doge_id, 6, 3, true, UnixNanos::from(100))
+            .unwrap();
+        assert_eq!(sub_prec_report.order_status, OrderStatus::Canceled);
+        assert_eq!(sub_prec_report.cancel_reason, None);
+
+        let mut later = crossed.clone();
+        later.update_time = Some(1_797_159_344_568 + 500);
+        let later_report = later
+            .to_order_status_report(account_id(), doge_id, 6, 0, true, UnixNanos::from(100))
+            .unwrap();
+        assert_eq!(later_report.order_status, OrderStatus::Canceled);
+        assert_eq!(later_report.cancel_reason, None);
+
+        // updateTime more than 50ms BEFORE creation must NOT pass as same-tick rejection.
+        let mut much_earlier = crossed.clone();
+        much_earlier.update_time = Some(1_797_159_344_568 - 500);
+        let much_earlier_report = much_earlier
+            .to_order_status_report(account_id(), doge_id, 6, 0, true, UnixNanos::from(100))
+            .unwrap();
+        assert_eq!(much_earlier_report.order_status, OrderStatus::Canceled);
+        assert_eq!(much_earlier_report.cancel_reason, None);
+
+        let mut no_time = crossed.clone();
+        no_time.time = None;
+        let no_time_report = no_time
+            .to_order_status_report(account_id(), doge_id, 6, 0, true, UnixNanos::from(100))
+            .unwrap();
+        assert_eq!(no_time_report.order_status, OrderStatus::Canceled);
+        assert_eq!(no_time_report.cancel_reason, None);
+
+        let mut ioc = crossed;
+        ioc.time_in_force = AsterTimeInForce::Ioc;
+        let ioc_report = ioc
+            .to_order_status_report(account_id(), doge_id, 6, 0, false, UnixNanos::from(100))
+            .unwrap();
+        assert_eq!(ioc_report.order_status, OrderStatus::Expired);
+        assert_eq!(ioc_report.cancel_reason, None);
     }
 }

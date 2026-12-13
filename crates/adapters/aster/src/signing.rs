@@ -208,7 +208,9 @@ impl AsterEip712Signer {
 
 /// Monotonic microsecond nonce generator.
 ///
-/// Aster requires `nonce` to be within +/- 60s of server time and strictly increasing per signer.
+/// Aster requires each `nonce` to be within +/- 60s of server time and unique within the signer's
+/// rolling 100-nonce replay window. Monotonic allocation avoids duplicate-microsecond collisions
+/// under bounded concurrent requests.
 #[derive(Debug)]
 pub struct NonceGenerator {
     last: AtomicU64,

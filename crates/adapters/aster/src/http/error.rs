@@ -212,6 +212,20 @@ impl AsterHttpError {
     pub const fn is_retryable_transport(&self) -> bool {
         matches!(self, Self::NetworkError(_) | Self::Timeout(_))
     }
+
+    /// Returns whether the error is safe to retry on an idempotent signed `GET` (which re-signs
+    /// with a fresh nonce per attempt).
+    #[must_use]
+    pub const fn is_retryable_signed_get(&self) -> bool {
+        self.is_retryable_transport()
+            || matches!(
+                self,
+                Self::AsterError {
+                    code: ASTER_CODE_NONCE_EXPIRED,
+                    ..
+                }
+            )
+    }
 }
 
 impl From<serde_json::Error> for AsterHttpError {

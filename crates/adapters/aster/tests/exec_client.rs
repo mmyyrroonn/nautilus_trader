@@ -40,7 +40,10 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use nautilus_aster::{
-    common::{consts::ASTER_VENUE, enums::AsterEnvironment},
+    common::{
+        consts::{ASTER_POST_ONLY_REJECT_REASON, ASTER_VENUE},
+        enums::AsterEnvironment,
+    },
     config::AsterExecutionClientConfig,
     execution::AsterExecutionClient,
 };
@@ -104,8 +107,11 @@ enum SubmitBehavior {
 struct MockExecState {
     hedge_mode: Arc<AtomicBool>,
     balance_calls: Arc<AtomicUsize>,
+    fail_next_balances_nonce: Arc<AtomicUsize>,
     listen_key_creates: Arc<AtomicUsize>,
     open_orders_calls: Arc<AtomicUsize>,
+    positions_calls: Arc<AtomicUsize>,
+    fail_next_positions: Arc<AtomicUsize>,
     single_order_queries: Arc<AtomicUsize>,
     cancel_all_calls: Arc<AtomicUsize>,
     cancel_single_calls: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
@@ -127,8 +133,11 @@ impl MockExecState {
         Self {
             hedge_mode: Arc::new(AtomicBool::new(false)),
             balance_calls: Arc::new(AtomicUsize::new(0)),
+            fail_next_balances_nonce: Arc::new(AtomicUsize::new(0)),
             listen_key_creates: Arc::new(AtomicUsize::new(0)),
             open_orders_calls: Arc::new(AtomicUsize::new(0)),
+            positions_calls: Arc::new(AtomicUsize::new(0)),
+            fail_next_positions: Arc::new(AtomicUsize::new(0)),
             single_order_queries: Arc::new(AtomicUsize::new(0)),
             cancel_all_calls: Arc::new(AtomicUsize::new(0)),
             cancel_single_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
@@ -217,10 +226,21 @@ async fn handle_position_mode(
 async fn handle_balances(
     State(state): State<MockExecState>,
     Query(params): Query<HashMap<String, String>>,
-) -> impl IntoResponse {
+) -> Response {
     assert_signed_params(&params);
     state.balance_calls.fetch_add(1, Ordering::SeqCst);
-    Json(state.balances_payload.lock().await.clone())
+    if state
+        .fail_next_balances_nonce
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+        .is_ok()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "code": -4225, "msg": "Nonce Expired" })),
+        )
+            .into_response();
+    }
+    Json(state.balances_payload.lock().await.clone()).into_response()
 }
 
 async fn handle_open_orders(
@@ -251,9 +271,21 @@ async fn handle_user_trades(
 async fn handle_position_risk(
     State(state): State<MockExecState>,
     Query(params): Query<HashMap<String, String>>,
-) -> impl IntoResponse {
+) -> Response {
     assert_signed_params(&params);
-    Json(state.positions_payload.lock().await.clone())
+    state.positions_calls.fetch_add(1, Ordering::SeqCst);
+    if state
+        .fail_next_positions
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+        .is_ok()
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "code": -1001, "msg": "transient positionRisk failure" })),
+        )
+            .into_response();
+    }
+    Json(state.positions_payload.lock().await.clone()).into_response()
 }
 
 async fn handle_get_order(
@@ -821,12 +853,13 @@ async fn test_exec_client_account_update_refresh_and_listen_key_expired_reconnec
     let _ = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
     let baseline_balances = state.balance_calls.load(Ordering::SeqCst);
 
-    // Push ACCOUNT_UPDATE with zero wallet balance -> emits drained zero AccountState directly,
-    // and non-zero wallet balance -> triggers REST balance refresh.
+    // Push ACCOUNT_UPDATE with zero wallet balance (timestamp strictly newer than initial REST
+    // fixture updateTime 1_788_571_663_397) -> emits drained zero AccountState directly, and
+    // non-zero wallet balance -> triggers REST balance refresh.
     state.push_ws(&json!({
         "e": "ACCOUNT_UPDATE",
-        "E": 1_736_000_020_000_i64,
-        "T": 1_736_000_020_000_i64,
+        "E": 1_788_571_670_000_i64,
+        "T": 1_788_571_670_000_i64,
         "a": {
             "m": "ORDER",
             "B": [
@@ -1122,6 +1155,573 @@ async fn test_exec_client_missing_load_id_fails_connect_and_batch_cancel_dispatc
         Duration::from_secs(3),
     )
     .await;
+
+    client.disconnect().await.expect("disconnect succeeds");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_exec_client_crossed_gtx_ws_emits_post_only_rejected_report() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+    replace_exec_event_sender(tx);
+
+    let state = MockExecState::new();
+    let addr = start_mock_exec_server(state.clone()).await;
+    let (mut client, _cache) = build_exec_client(addr, vec!["BTCUSDT-PERP.ASTER".to_string()]);
+    client.connect().await.expect("connect succeeds");
+    let _ = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
+
+    // 1. Sanitized mainnet crossed-GTX WS pair: NEW then EXPIRED with identical T and zero fills.
+    state.push_ws(&json!({
+        "e": "ORDER_TRADE_UPDATE",
+        "T": 1_797_159_344_550_i64,
+        "E": 1_797_159_344_568_i64,
+        "o": {
+            "s": "BTCUSDT",
+            "c": "crossed-gtx-ws-001",
+            "S": "BUY",
+            "o": "LIMIT",
+            "f": "GTX",
+            "q": "0.010",
+            "p": "95000.00",
+            "ap": "0",
+            "sp": "0",
+            "x": "NEW",
+            "X": "NEW",
+            "i": 3_253_013_199_i64,
+            "l": "0",
+            "z": "0",
+            "L": "0",
+            "T": 1_797_159_344_550_i64,
+            "t": 0,
+            "m": false,
+            "R": false,
+            "ps": "BOTH"
+        }
+    }));
+    state.push_ws(&json!({
+        "e": "ORDER_TRADE_UPDATE",
+        "T": 1_797_159_344_550_i64,
+        "E": 1_797_159_344_568_i64,
+        "o": {
+            "s": "BTCUSDT",
+            "c": "crossed-gtx-ws-001",
+            "S": "BUY",
+            "o": "LIMIT",
+            "f": "GTX",
+            "q": "0.010",
+            "p": "95000.00",
+            "ap": "0",
+            "sp": "0",
+            "x": "EXPIRED",
+            "X": "EXPIRED",
+            "i": 3_253_013_199_i64,
+            "l": "0",
+            "z": "0",
+            "L": "0",
+            "T": 1_797_159_344_550_i64,
+            "t": 0,
+            "m": false,
+            "R": false,
+            "ps": "BOTH"
+        }
+    }));
+    // Replay the exact same EXPIRED frame: must remain idempotently Rejected(due_post_only).
+    state.push_ws(&json!({
+        "e": "ORDER_TRADE_UPDATE",
+        "T": 1_797_159_344_550_i64,
+        "E": 1_797_159_344_568_i64,
+        "o": {
+            "s": "BTCUSDT",
+            "c": "crossed-gtx-ws-001",
+            "S": "BUY",
+            "o": "LIMIT",
+            "f": "GTX",
+            "q": "0.010",
+            "p": "95000.00",
+            "ap": "0",
+            "sp": "0",
+            "x": "EXPIRED",
+            "X": "EXPIRED",
+            "i": 3_253_013_199_i64,
+            "l": "0",
+            "z": "0",
+            "L": "0",
+            "T": 1_797_159_344_550_i64,
+            "t": 0,
+            "m": false,
+            "R": false,
+            "ps": "BOTH"
+        }
+    }));
+
+    // 2. Non-crossed GTX that later expires at a different transaction timestamp must NOT be
+    // classified as a post-only rejection.
+    state.push_ws(&json!({
+        "e": "ORDER_TRADE_UPDATE",
+        "T": 1_797_159_350_000_i64,
+        "E": 1_797_159_350_010_i64,
+        "o": {
+            "s": "BTCUSDT",
+            "c": "later-expired-gtx-002",
+            "S": "BUY",
+            "o": "LIMIT",
+            "f": "GTX",
+            "q": "0.010",
+            "p": "90000.00",
+            "ap": "0",
+            "sp": "0",
+            "x": "NEW",
+            "X": "NEW",
+            "i": 3_253_013_200_i64,
+            "l": "0",
+            "z": "0",
+            "L": "0",
+            "T": 1_797_159_350_000_i64,
+            "t": 0,
+            "m": false,
+            "R": false,
+            "ps": "BOTH"
+        }
+    }));
+    state.push_ws(&json!({
+        "e": "ORDER_TRADE_UPDATE",
+        "T": 1_797_159_355_000_i64,
+        "E": 1_797_159_355_010_i64,
+        "o": {
+            "s": "BTCUSDT",
+            "c": "later-expired-gtx-002",
+            "S": "BUY",
+            "o": "LIMIT",
+            "f": "GTX",
+            "q": "0.010",
+            "p": "90000.00",
+            "ap": "0",
+            "sp": "0",
+            "x": "EXPIRED",
+            "X": "EXPIRED",
+            "i": 3_253_013_200_i64,
+            "l": "0",
+            "z": "0",
+            "L": "0",
+            "T": 1_797_159_355_000_i64,
+            "t": 0,
+            "m": false,
+            "R": false,
+            "ps": "BOTH"
+        }
+    }));
+
+    let mut reports = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while reports.len() < 5 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Some(ExecutionEvent::Report(ExecutionReport::Order(report))) =
+            tokio::time::timeout(remaining, rx.recv()).await.unwrap()
+        {
+            reports.push(*report);
+        }
+    }
+
+    assert_eq!(reports[0].order_status, OrderStatus::Accepted);
+    assert_eq!(reports[0].venue_order_id, VenueOrderId::from("3253013199"));
+    assert_eq!(reports[1].order_status, OrderStatus::Rejected);
+    assert_eq!(reports[1].venue_order_id, VenueOrderId::from("3253013199"));
+    assert_eq!(
+        reports[1].cancel_reason.as_deref(),
+        Some(ASTER_POST_ONLY_REJECT_REASON)
+    );
+    assert_eq!(reports[2].order_status, OrderStatus::Rejected);
+    assert_eq!(reports[2].venue_order_id, VenueOrderId::from("3253013199"));
+    assert_eq!(
+        reports[2].cancel_reason.as_deref(),
+        Some(ASTER_POST_ONLY_REJECT_REASON)
+    );
+
+    assert_eq!(reports[3].order_status, OrderStatus::Accepted);
+    assert_eq!(reports[3].venue_order_id, VenueOrderId::from("3253013200"));
+    assert_eq!(reports[4].order_status, OrderStatus::Canceled);
+    assert_eq!(reports[4].venue_order_id, VenueOrderId::from("3253013200"));
+    assert_eq!(reports[4].cancel_reason, None);
+
+    client.disconnect().await.expect("disconnect succeeds");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_exec_client_reconnect_retry_not_starved_by_continuous_ws_traffic() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+    replace_exec_event_sender(tx);
+
+    let state = MockExecState::new();
+    let addr = start_mock_exec_server(state.clone()).await;
+    let (mut client, _cache) = build_exec_client(addr, vec!["BTCUSDT-PERP.ASTER".to_string()]);
+    client.connect().await.expect("connect succeeds");
+
+    // Fail the first post-reconnect positionRisk sweep so reconciliation stays incomplete and arms
+    // the 1-second retry deadline.
+    state.fail_next_positions.store(1, Ordering::SeqCst);
+    state.push_ws(&json!({
+        "e": "listenKeyExpired",
+        "E": 1_788_571_680_000_i64
+    }));
+
+    // Wait for the initial reconnect attempt to hit positionRisk (and fail once).
+    wait_until_async(
+        || {
+            let state = state.clone();
+            async move {
+                state.listen_key_creates.load(Ordering::SeqCst) >= 2
+                    && state.positions_calls.load(Ordering::SeqCst) >= 1
+            }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // Continuously flood private WS traffic every 50ms (20x faster than the 1s retry delay);
+    // the absolute retry deadline must still fire and complete the second sweep.
+    let traffic_state = state.clone();
+    let stop_traffic = Arc::new(AtomicBool::new(false));
+    let stop_clone = Arc::clone(&stop_traffic);
+    let traffic_task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(50));
+        while !stop_clone.load(Ordering::Relaxed) {
+            ticker.tick().await;
+            traffic_state.push_ws(&json!({
+                "e": "ACCOUNT_CONFIG_UPDATE",
+                "E": 1_788_571_681_000_i64
+            }));
+        }
+    });
+
+    wait_until_async(
+        || {
+            let state = state.clone();
+            async move { state.positions_calls.load(Ordering::SeqCst) >= 2 }
+        },
+        Duration::from_secs(4),
+    )
+    .await;
+
+    stop_traffic.store(true, Ordering::Relaxed);
+    let _ = traffic_task.await;
+    client.disconnect().await.expect("disconnect succeeds");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_exec_client_reconnect_recovers_older_resting_order_canceled_during_outage() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+    replace_exec_event_sender(tx);
+
+    let state = MockExecState::new();
+    let addr = start_mock_exec_server(state.clone()).await;
+    let (mut client, _cache) = build_exec_client(addr, vec!["BTCUSDT-PERP.ASTER".to_string()]);
+    client.connect().await.expect("connect succeeds");
+    let _ = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
+
+    // Seed an open resting order via live WS NEW (tracked in known_open_orders).
+    state.push_ws(&json!({
+        "e": "ORDER_TRADE_UPDATE",
+        "T": 1_788_571_675_000_i64,
+        "E": 1_788_571_675_010_i64,
+        "o": {
+            "s": "BTCUSDT",
+            "c": "older-resting-777",
+            "S": "BUY",
+            "o": "LIMIT",
+            "f": "GTC",
+            "q": "0.010",
+            "p": "80000.00",
+            "ap": "0",
+            "sp": "0",
+            "x": "NEW",
+            "X": "NEW",
+            "i": 777_888_i64,
+            "l": "0",
+            "z": "0",
+            "L": "0",
+            "T": 1_788_571_675_000_i64,
+            "t": 0,
+            "m": false,
+            "R": false,
+            "ps": "BOTH"
+        }
+    }));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Some(ExecutionEvent::Report(ExecutionReport::Order(report))) =
+            tokio::time::timeout(remaining, rx.recv()).await.unwrap()
+            && report.venue_order_id == VenueOrderId::from("777888")
+            && report.order_status == OrderStatus::Accepted
+        {
+            break;
+        }
+    }
+
+    // Simulate outage: order 777888 was canceled during WS drop, is absent from both openOrders
+    // and bounded allOrders, and is only returned by targeted GET /fapi/v3/order.
+    let mut canceled = load_fixture_json("http_order.json");
+    canceled["orderId"] = json!(777_888_i64);
+    canceled["symbol"] = json!("BTCUSDT");
+    canceled["clientOrderId"] = json!("older-resting-777");
+    canceled["status"] = json!("CANCELED");
+    canceled["updateTime"] = json!(1_788_571_685_000_i64);
+    *state.single_order_payload.lock().await = canceled;
+    *state.open_orders_payload.lock().await = json!([]);
+    *state.all_orders_payload.lock().await = json!([]);
+    let baseline_single = state.single_order_queries.load(Ordering::SeqCst);
+
+    state.push_ws(&json!({
+        "e": "listenKeyExpired",
+        "E": 1_788_571_690_000_i64
+    }));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut recovered_cancel = false;
+    while !recovered_cancel {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Some(ExecutionEvent::Report(ExecutionReport::Order(report))) =
+            tokio::time::timeout(remaining, rx.recv()).await.unwrap()
+            && report.venue_order_id == VenueOrderId::from("777888")
+            && report.order_status == OrderStatus::Canceled
+        {
+            recovered_cancel = true;
+        }
+    }
+    assert!(
+        state.single_order_queries.load(Ordering::SeqCst) > baseline_single,
+        "reconnect must query GET /fapi/v3/order for missing known open orders"
+    );
+
+    client.disconnect().await.expect("disconnect succeeds");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_exec_client_stale_ws_zero_balance_triggers_rest_refresh_without_zeroing() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+    replace_exec_event_sender(tx);
+
+    let state = MockExecState::new();
+    let addr = start_mock_exec_server(state.clone()).await;
+    let (mut client, _cache) = build_exec_client(addr, vec!["BTCUSDT-PERP.ASTER".to_string()]);
+    client.connect().await.expect("connect succeeds");
+    // Drain initial REST AccountState (USDT updateTime = 1_788_571_663_397, balance = 1000).
+    let _ = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
+    let baseline_balances = state.balance_calls.load(Ordering::SeqCst);
+
+    // Push delayed/older zero-wallet WS ACCOUNT_UPDATE for USDT (T < 1_788_571_663_397).
+    state.push_ws(&json!({
+        "e": "ACCOUNT_UPDATE",
+        "E": 1_788_571_600_050_i64,
+        "T": 1_788_571_600_000_i64,
+        "a": {
+            "m": "ORDER",
+            "B": [
+                { "a": "USDT", "wb": "0.00000000", "cw": "0.00000000", "bc": "0" }
+            ],
+            "P": []
+        }
+    }));
+
+    // Must trigger authoritative REST refresh and NEVER emit a zero USDT AccountState.
+    wait_until_async(
+        || {
+            let state = state.clone();
+            async move { state.balance_calls.load(Ordering::SeqCst) > baseline_balances }
+        },
+        Duration::from_secs(3),
+    )
+    .await;
+
+    let acct = match tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+    {
+        Some(ExecutionEvent::Account(acct)) => acct,
+        other => panic!("expected REST AccountState after stale zero WS frame, got {other:?}"),
+    };
+    let usdt = acct
+        .balances
+        .iter()
+        .find(|b| b.currency.code.as_str() == "USDT")
+        .expect("USDT balance present");
+    assert!(
+        !usdt.total.is_zero(),
+        "stale WS zero-wallet frame must NOT overwrite newer REST USDT balance with zero"
+    );
+
+    // Reverse race: publish a fresh WS zero for USDT (T > REST updateTime), then send a duplicate
+    // zero at the same T to trigger a REST refresh returning the older non-zero USDT row. The
+    // stale REST USDT row MUST be filtered out so drained funds are never resurrected.
+    state.push_ws(&json!({
+        "e": "ACCOUNT_UPDATE",
+        "E": 1_788_571_670_010_i64,
+        "T": 1_788_571_670_000_i64,
+        "a": {
+            "m": "ORDER",
+            "B": [
+                { "a": "USDT", "wb": "0.00000000", "cw": "0.00000000", "bc": "0" }
+            ],
+            "P": []
+        }
+    }));
+    let zero_acct = match tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+    {
+        Some(ExecutionEvent::Account(acct)) => acct,
+        other => panic!("expected fresh WS zero AccountState, got {other:?}"),
+    };
+    assert!(
+        zero_acct
+            .balances
+            .iter()
+            .any(|b| b.currency.code.as_str() == "USDT" && b.total.is_zero()),
+        "fresh WS zero USDT must be emitted"
+    );
+
+    // Duplicate zero at identical T triggers REST refresh; also inject one transient -4225 nonce
+    // error to prove idempotent signed_get retries with a fresh nonce cleanly.
+    let before_dup_calls = state.balance_calls.load(Ordering::SeqCst);
+    state.fail_next_balances_nonce.store(1, Ordering::SeqCst);
+    state.push_ws(&json!({
+        "e": "ACCOUNT_UPDATE",
+        "E": 1_788_571_670_010_i64,
+        "T": 1_788_571_670_000_i64,
+        "a": {
+            "m": "ORDER",
+            "B": [
+                { "a": "USDT", "wb": "0.00000000", "cw": "0.00000000", "bc": "0" }
+            ],
+            "P": []
+        }
+    }));
+
+    wait_until_async(
+        || {
+            let state = state.clone();
+            async move { state.balance_calls.load(Ordering::SeqCst) >= before_dup_calls + 2 }
+        },
+        Duration::from_secs(4),
+    )
+    .await;
+
+    let rest_acct = match tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+    {
+        Some(ExecutionEvent::Account(acct)) => acct,
+        other => panic!("expected filtered REST AccountState after -4225 retry, got {other:?}"),
+    };
+    assert!(
+        !rest_acct
+            .balances
+            .iter()
+            .any(|b| b.currency.code.as_str() == "USDT"),
+        "stale REST USDT row (updateTime < WS zero T) must be filtered out and never resurrect drained balance"
+    );
+
+    client.disconnect().await.expect("disconnect succeeds");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_exec_client_round2_balance_retry_bootstrap_guard_and_scope_isolation() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+    replace_exec_event_sender(tx);
+
+    // 1. Empty initial balance payload must fail connect() instead of reporting connected without
+    // usable account state.
+    let empty_state = MockExecState::new();
+    *empty_state.balances_payload.lock().await = json!([]);
+    let empty_addr = start_mock_exec_server(empty_state).await;
+    let (mut empty_client, _cache) =
+        build_exec_client(empty_addr, vec!["BTCUSDT-PERP.ASTER".to_string()]);
+    assert!(
+        empty_client.connect().await.is_err(),
+        "connect() must fail when initial balance response contains no usable rows"
+    );
+
+    // 2. Out-of-scope openOrders row with malformed executedQty must be ignored before ranking and
+    // must NOT break reconciliation for a BTC-only client.
+    let state = MockExecState::new();
+    let mut bad_eth = load_fixture_json("http_order.json");
+    bad_eth["symbol"] = json!("ETHUSDT");
+    bad_eth["orderId"] = json!(999_001_i64);
+    bad_eth["executedQty"] = json!("corrupt-qty");
+    *state.open_orders_payload.lock().await = json!([bad_eth]);
+
+    let addr = start_mock_exec_server(state.clone()).await;
+    let (mut client, _cache) = build_exec_client(addr, vec!["BTCUSDT-PERP.ASTER".to_string()]);
+    client.connect().await.expect("connect succeeds");
+    let _ = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
+
+    let mass = client
+        .generate_mass_status(Some(10))
+        .await
+        .expect("out-of-scope malformed row must not fail BTC-only mass status")
+        .expect("Some(ExecutionMassStatus)");
+    assert!(mass.order_reports().is_empty());
+
+    // 3. Pending non-zero WS update followed by a lagging REST response must retry until REST
+    // catches up to the WS watermark and publish the updated balance.
+    let baseline_calls = state.balance_calls.load(Ordering::SeqCst);
+    state.push_ws(&json!({
+        "e": "ACCOUNT_UPDATE",
+        "E": 1_788_571_680_010_i64,
+        "T": 1_788_571_680_000_i64,
+        "a": {
+            "m": "WITHDRAW",
+            "B": [
+                { "a": "USDT", "wb": "100.00000000", "cw": "100.00000000", "bc": "-900" }
+            ],
+            "P": []
+        }
+    }));
+
+    // Wait for the first (lagging) REST fetch with old updateTime=1_788_571_663_397, then advance
+    // the mock REST payload to the fresh withdrawn balance so the bounded retry observes it.
+    wait_until_async(
+        || {
+            let state = state.clone();
+            async move { state.balance_calls.load(Ordering::SeqCst) > baseline_calls }
+        },
+        Duration::from_secs(3),
+    )
+    .await;
+
+    *state.balances_payload.lock().await = json!([
+        {
+            "asset": "USDT",
+            "balance": "100.00000000",
+            "availableBalance": "100.00000000",
+            "updateTime": 1_788_571_680_000_i64
+        }
+    ]);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let mut saw_100_usdt = false;
+    while !saw_100_usdt {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Some(ExecutionEvent::Account(acct)) =
+            tokio::time::timeout(remaining, rx.recv()).await.unwrap()
+            && acct.balances.iter().any(|b| {
+                b.currency.code.as_str() == "USDT"
+                    && b.total.as_decimal() == rust_decimal::Decimal::from(100)
+            })
+        {
+            saw_100_usdt = true;
+        }
+    }
+    assert!(
+        state.balance_calls.load(Ordering::SeqCst) >= baseline_calls + 2,
+        "stale REST response for pending non-zero WS update must trigger bounded retry"
+    );
 
     client.disconnect().await.expect("disconnect succeeds");
 }

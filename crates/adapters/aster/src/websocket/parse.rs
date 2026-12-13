@@ -34,8 +34,12 @@ use rust_decimal::Decimal;
 
 use crate::{
     common::{
+        consts::ASTER_POST_ONLY_REJECT_REASON,
         currency::resolve_currency,
-        enums::{AsterKlineInterval, AsterOrderType, parse_aster_trigger_type},
+        enums::{
+            AsterExecutionType, AsterKlineInterval, AsterOrderStatus, AsterOrderType,
+            AsterTimeInForce, parse_aster_trigger_type,
+        },
         parse::{millis_to_nanos, parse_decimal, parse_price, parse_quantity},
     },
     http::models::{AsterAggTrade, AsterFundingRateRecord, AsterKline, AsterOrderBookSnapshot},
@@ -441,6 +445,48 @@ fn interval_to_bar_spec(interval: &str) -> anyhow::Result<BarSpecification> {
     Ok(BarSpecification::new(step, agg, PriceType::Last))
 }
 
+/// Returns the non-zero matching-engine transaction timestamp (`T`) for an `ORDER_TRADE_UPDATE`.
+#[must_use]
+pub const fn order_update_tx_time_ms(msg: &AsterOrderUpdateMsg) -> i64 {
+    if msg.order.trade_time > 0 {
+        msg.order.trade_time
+    } else {
+        msg.transaction_time
+    }
+}
+
+/// Returns whether `msg` is Aster's immediate crossed-`GTX` rejection frame (`x=EXPIRED`,
+/// `X=EXPIRED`, explicit zero `l` and `z`) matching the prior `NEW` frame's transaction timestamp.
+#[must_use]
+pub fn is_immediate_gtx_expiry_update(msg: &AsterOrderUpdateMsg, new_tx_time_ms: i64) -> bool {
+    let o = &msg.order;
+    if o.time_in_force != AsterTimeInForce::Gtx
+        || o.execution_type != AsterExecutionType::Expired
+        || o.order_status != AsterOrderStatus::Expired
+    {
+        return false;
+    }
+
+    let tx_time = order_update_tx_time_ms(msg);
+    if new_tx_time_ms <= 0 || tx_time != new_tx_time_ms {
+        return false;
+    }
+
+    let last_zero = !o.last_filled_qty.is_empty()
+        && parse_decimal(&o.last_filled_qty, "last_filled_qty").is_ok_and(|d| d.is_zero());
+    let cum_zero = !o.cumulative_filled_qty.is_empty()
+        && parse_decimal(&o.cumulative_filled_qty, "cumulative_filled_qty")
+            .is_ok_and(|d| d.is_zero());
+    last_zero && cum_zero
+}
+
+/// Marks an [`OrderStatusReport`] as a post-only rejection (`OrderStatus::Rejected` with
+/// [`ASTER_POST_ONLY_REJECT_REASON`]) so Nautilus emits `OrderRejected(due_post_only=true)`.
+pub fn mark_report_post_only_rejected(report: &mut OrderStatusReport) {
+    report.order_status = nautilus_model::enums::OrderStatus::Rejected;
+    report.cancel_reason = Some(ASTER_POST_ONLY_REJECT_REASON.to_string());
+}
+
 /// Parses an `ORDER_TRADE_UPDATE` message into an [`OrderStatusReport`].
 ///
 /// # Errors
@@ -720,5 +766,114 @@ mod tests {
             Some(TrailingOffsetType::BasisPoints)
         );
         assert_eq!(report.trailing_offset, Some(Decimal::from(30)));
+    }
+
+    #[rstest]
+    fn test_immediate_gtx_expiry_detection_and_negative_cases() {
+        // Sanitized mainnet WS ORDER_TRADE_UPDATE pair for a crossed LIMIT GTX BUY order.
+        let new_raw = r#"{
+            "e": "ORDER_TRADE_UPDATE",
+            "T": 1797159344550,
+            "E": 1797159344568,
+            "o": {
+                "s": "DOGEUSDT",
+                "c": "qa-crossed-gtx-001",
+                "S": "BUY",
+                "o": "LIMIT",
+                "f": "GTX",
+                "q": "130",
+                "p": "0.092000",
+                "ap": "0",
+                "sp": "0",
+                "x": "NEW",
+                "X": "NEW",
+                "i": 3253013199,
+                "l": "0",
+                "z": "0",
+                "L": "0",
+                "T": 1797159344550,
+                "t": 0,
+                "m": false,
+                "R": false,
+                "ps": "BOTH"
+            }
+        }"#;
+        let expired_raw = r#"{
+            "e": "ORDER_TRADE_UPDATE",
+            "T": 1797159344550,
+            "E": 1797159344568,
+            "o": {
+                "s": "DOGEUSDT",
+                "c": "qa-crossed-gtx-001",
+                "S": "BUY",
+                "o": "LIMIT",
+                "f": "GTX",
+                "q": "130",
+                "p": "0.092000",
+                "ap": "0",
+                "sp": "0",
+                "x": "EXPIRED",
+                "X": "EXPIRED",
+                "i": 3253013199,
+                "l": "0",
+                "z": "0",
+                "L": "0",
+                "T": 1797159344550,
+                "t": 0,
+                "m": false,
+                "R": false,
+                "ps": "BOTH"
+            }
+        }"#;
+        let new_msg: AsterOrderUpdateMsg = serde_json::from_str(new_raw).unwrap();
+        let expired_msg: AsterOrderUpdateMsg = serde_json::from_str(expired_raw).unwrap();
+        let new_tx = order_update_tx_time_ms(&new_msg);
+        assert_eq!(new_tx, 1_797_159_344_550);
+        assert!(is_immediate_gtx_expiry_update(&expired_msg, new_tx));
+
+        let mut report = parse_order_update_to_status_report(
+            &expired_msg,
+            AccountId::from("ASTER-001"),
+            InstrumentId::from("DOGEUSDT-PERP.ASTER"),
+            6,
+            0,
+            true,
+            UnixNanos::from(100),
+        )
+        .unwrap();
+        mark_report_post_only_rejected(&mut report);
+        assert_eq!(
+            report.order_status,
+            nautilus_model::enums::OrderStatus::Rejected
+        );
+        assert_eq!(
+            report.cancel_reason.as_deref(),
+            Some(ASTER_POST_ONLY_REJECT_REASON)
+        );
+
+        // Negative cases: mismatched tx_time, zero tx_time, non-zero fills, empty fill fields,
+        // EXPIRED_IN_MATCH (STP), RPI, and IOC must return false.
+        assert!(!is_immediate_gtx_expiry_update(&expired_msg, new_tx - 1));
+        assert!(!is_immediate_gtx_expiry_update(&expired_msg, 0));
+
+        let mut non_zero_fill = expired_msg.clone();
+        non_zero_fill.order.cumulative_filled_qty = "10".to_string();
+        assert!(!is_immediate_gtx_expiry_update(&non_zero_fill, new_tx));
+
+        let mut missing_qty = expired_msg.clone();
+        missing_qty.order.last_filled_qty.clear();
+        assert!(!is_immediate_gtx_expiry_update(&missing_qty, new_tx));
+
+        let mut stp = expired_msg.clone();
+        stp.order.order_status = AsterOrderStatus::ExpiredInMatch;
+        assert!(!is_immediate_gtx_expiry_update(&stp, new_tx));
+
+        let mut rpi = expired_msg.clone();
+        rpi.order.time_in_force = AsterTimeInForce::Rpi;
+        assert!(!is_immediate_gtx_expiry_update(&rpi, new_tx));
+
+        let mut ioc = expired_msg;
+        ioc.order.time_in_force = AsterTimeInForce::Ioc;
+        assert!(!is_immediate_gtx_expiry_update(&ioc, new_tx));
     }
 }
