@@ -503,29 +503,32 @@ pub fn parse_order_update_to_status_report(
     report.post_only = o.time_in_force.is_post_only();
     report.reduce_only = o.is_reduce_only;
 
-    let stop_or_activate = if o.stop_price.is_empty() {
-        o.activate_price.as_deref().filter(|s| !s.is_empty())
-    } else {
-        Some(o.stop_price.as_str())
-    };
-    if let Some(raw) = stop_or_activate
-        && let Ok(trigger) = parse_price(raw, price_precision, "stop_price")
+    if o.order_type == AsterOrderType::TrailingStopMarket {
+        if let Some(raw) = o.activate_price.as_deref().filter(|s| !s.is_empty())
+            && let Ok(activation) = parse_price(raw, price_precision, "activate_price")
+            && !activation.is_zero()
+        {
+            report.activation_price = Some(activation);
+        }
+        if let Some(raw) = o.callback_rate.as_deref()
+            && let Ok(pct) = parse_decimal(raw, "callback_rate")
+            && pct > Decimal::ZERO
+        {
+            report.trailing_offset = Some(pct * Decimal::from(100));
+            report.trailing_offset_type = Some(TrailingOffsetType::BasisPoints);
+        }
+    } else if !o.stop_price.is_empty()
+        && let Ok(trigger) = parse_price(&o.stop_price, price_precision, "stop_price")
         && !trigger.is_zero()
     {
         report.trigger_price = Some(trigger);
     }
 
-    if o.order_type.is_conditional() || report.trigger_price.is_some() {
-        report.trigger_type = Some(parse_aster_trigger_type(o.working_type.as_deref()));
-    }
-
-    if o.order_type == AsterOrderType::TrailingStopMarket
-        && let Some(raw) = o.callback_rate.as_deref()
-        && let Ok(pct) = parse_decimal(raw, "callback_rate")
-        && pct > Decimal::ZERO
+    if o.order_type.is_conditional()
+        || report.trigger_price.is_some()
+        || report.activation_price.is_some()
     {
-        report.trailing_offset = Some(pct * Decimal::from(100));
-        report.trailing_offset_type = Some(TrailingOffsetType::BasisPoints);
+        report.trigger_type = Some(parse_aster_trigger_type(o.working_type.as_deref()));
     }
 
     if filled_qty.as_decimal() > Decimal::ZERO
@@ -660,5 +663,62 @@ mod tests {
         let (mark, index, _funding) = parse_mark_price(&msg, &inst, UnixNanos::default()).unwrap();
         assert_eq!(mark.value.to_string(), "11794.15000000");
         assert_eq!(index.value.to_string(), "11784.62659091");
+    }
+
+    #[rstest]
+    fn test_ws_trailing_stop_maps_activation_price_and_ignores_stop_price() {
+        use nautilus_model::enums::TriggerType;
+
+        let raw = r#"{
+            "e": "ORDER_TRADE_UPDATE",
+            "E": 1736000000000,
+            "T": 1736000000000,
+            "o": {
+                "s": "BTCUSDT",
+                "c": "tsm-001",
+                "S": "BUY",
+                "o": "TRAILING_STOP_MARKET",
+                "f": "GTC",
+                "q": "0.400",
+                "p": "0",
+                "ap": "0",
+                "sp": "9300",
+                "x": "NEW",
+                "X": "NEW",
+                "i": 1917641,
+                "l": "0",
+                "z": "0",
+                "L": "0",
+                "T": 1736000000000,
+                "t": 0,
+                "m": false,
+                "R": false,
+                "ps": "BOTH",
+                "wt": "CONTRACT_PRICE",
+                "AP": "9020",
+                "cr": "0.3"
+            }
+        }"#;
+        let msg: AsterOrderUpdateMsg = serde_json::from_str(raw).unwrap();
+        let report = parse_order_update_to_status_report(
+            &msg,
+            AccountId::from("ASTER-001"),
+            InstrumentId::from("BTCUSDT-PERP.ASTER"),
+            2,
+            3,
+            true,
+            UnixNanos::default(),
+        )
+        .unwrap();
+
+        assert_eq!(report.order_type, OrderType::TrailingStopMarket);
+        assert_eq!(report.trigger_price, None);
+        assert_eq!(report.activation_price, Some(Price::from("9020.00")));
+        assert_eq!(report.trigger_type, Some(TriggerType::LastPrice));
+        assert_eq!(
+            report.trailing_offset_type,
+            Some(TrailingOffsetType::BasisPoints)
+        );
+        assert_eq!(report.trailing_offset, Some(Decimal::from(30)));
     }
 }

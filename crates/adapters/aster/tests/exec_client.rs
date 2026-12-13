@@ -51,7 +51,7 @@ use nautilus_common::{
     messages::{
         ExecutionEvent, ExecutionReport,
         execution::{
-            CancelAllOrders, CancelOrder, GenerateOrderStatusReportBuilder,
+            BatchCancelOrders, CancelAllOrders, CancelOrder, GenerateOrderStatusReportBuilder,
             GeneratePositionStatusReportsBuilder, ModifyOrder, SubmitOrder,
         },
     },
@@ -1046,6 +1046,82 @@ async fn test_exec_client_codex_reconciliation_regressions() {
             .is_err(),
         "malformed in-scope position row must return Err to prevent synthetic flat closure"
     );
+
+    client.disconnect().await.expect("disconnect succeeds");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_exec_client_missing_load_id_fails_connect_and_batch_cancel_dispatches() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+    replace_exec_event_sender(tx);
+
+    let state = MockExecState::new();
+    let addr = start_mock_exec_server(state.clone()).await;
+
+    // 1. Explicitly requested load_id absent from exchangeInfo must fail connect().
+    let (mut missing_client, _cache) =
+        build_exec_client(addr, vec!["DOESNOTEXISTUSDT-PERP.ASTER".to_string()]);
+    let err = missing_client
+        .connect()
+        .await
+        .expect_err("missing selected execution instrument must fail connect");
+    assert!(
+        err.to_string().contains("DOESNOTEXISTUSDT-PERP.ASTER"),
+        "{err}"
+    );
+
+    // 2. batch_cancel_orders dispatches each constituent cancel to DELETE /fapi/v3/order.
+    let (mut client, _cache) = build_exec_client(addr, vec!["BTCUSDT-PERP.ASTER".to_string()]);
+    client.connect().await.expect("connect succeeds");
+    state.cancel_single_calls.lock().await.clear();
+
+    let batch = BatchCancelOrders::new(
+        TraderId::from("TRADER-001"),
+        Some(ClientId::from("ASTER")),
+        StrategyId::from("STRAT-001"),
+        btc_perp(),
+        vec![
+            CancelOrder::new(
+                TraderId::from("TRADER-001"),
+                Some(ClientId::from("ASTER")),
+                StrategyId::from("STRAT-001"),
+                btc_perp(),
+                ClientOrderId::from("batch-c1"),
+                Some(VenueOrderId::from("1001")),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ),
+            CancelOrder::new(
+                TraderId::from("TRADER-001"),
+                Some(ClientId::from("ASTER")),
+                StrategyId::from("STRAT-001"),
+                btc_perp(),
+                ClientOrderId::from("batch-c2"),
+                Some(VenueOrderId::from("1002")),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ),
+        ],
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+    client.batch_cancel_orders(batch).unwrap();
+
+    wait_until_async(
+        || {
+            let state = state.clone();
+            async move { state.cancel_single_calls.lock().await.len() == 2 }
+        },
+        Duration::from_secs(3),
+    )
+    .await;
 
     client.disconnect().await.expect("disconnect succeeds");
 }

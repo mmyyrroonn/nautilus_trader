@@ -30,10 +30,11 @@ use nautilus_common::{
     clients::ExecutionClient,
     live::runner::{get_exec_event_sender, try_get_exec_event_sender},
     messages::execution::{
-        CancelAllOrders, CancelOrder, GenerateFillReports, GenerateFillReportsBuilder,
-        GenerateOrderStatusReport, GenerateOrderStatusReports, GenerateOrderStatusReportsBuilder,
-        GeneratePositionStatusReports, GeneratePositionStatusReportsBuilder, ModifyOrder,
-        QueryAccount, QueryOrder, SubmitOrder,
+        BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
+        GenerateFillReportsBuilder, GenerateOrderStatusReport, GenerateOrderStatusReports,
+        GenerateOrderStatusReportsBuilder, GeneratePositionStatusReports,
+        GeneratePositionStatusReportsBuilder, ModifyOrder, QueryAccount, QueryOrder, SubmitOrder,
+        SubmitOrderList,
     },
 };
 use nautilus_core::{
@@ -445,6 +446,11 @@ struct BalanceRefreshCoordinator {
 }
 
 impl BalanceRefreshCoordinator {
+    fn invalidate(&self) {
+        let _guard = self.publish_mu.lock();
+        self.seq.fetch_add(1, Ordering::AcqRel);
+    }
+
     fn publish_ws_zeros(
         &self,
         zero_balances: Vec<AccountBalance>,
@@ -508,6 +514,10 @@ impl BalanceRefreshCoordinator {
                         let ts_event = clock.get_time_ns();
                         let superseded = {
                             let _guard = coordinator.publish_mu.lock();
+                            if cancel.is_cancelled() {
+                                coordinator.in_flight.store(false, Ordering::Release);
+                                return;
+                            }
                             if coordinator.seq.load(Ordering::Acquire) == observed {
                                 if !balances.is_empty() {
                                     emitter.emit_account_state(
@@ -533,7 +543,8 @@ impl BalanceRefreshCoordinator {
                 }
 
                 coordinator.in_flight.store(false, Ordering::Release);
-                if coordinator.seq.load(Ordering::Acquire) != observed
+                if !cancel.is_cancelled()
+                    && coordinator.seq.load(Ordering::Acquire) != observed
                     && coordinator
                         .in_flight
                         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -657,6 +668,20 @@ impl AsterExecutionClient {
             self.clock.get_time_ns(),
         )
         .await?;
+
+        let loaded_ids: AHashSet<InstrumentId> = loaded.iter().map(Instrument::id).collect();
+        let missing: Vec<String> = self
+            .selector
+            .load_ids()
+            .iter()
+            .filter(|id| !loaded_ids.contains(id))
+            .map(ToString::to_string)
+            .collect();
+        anyhow::ensure!(
+            missing.is_empty(),
+            "Requested Aster execution instruments could not be loaded from exchangeInfo: {}",
+            missing.join(", ")
+        );
 
         self.instruments.write().replace(loaded);
         Ok(())
@@ -921,6 +946,7 @@ impl ExecutionClient for AsterExecutionClient {
         }
         log::info!("Stopping Aster execution client {}", self.core.client_id);
         self.cancellation_token.cancel();
+        self.balance_refresh.invalidate();
         for handle in self.tasks.lock().drain(..) {
             handle.abort();
         }
@@ -941,6 +967,7 @@ impl ExecutionClient for AsterExecutionClient {
         }
 
         self.cancellation_token = CancellationToken::new();
+        self.balance_refresh.invalidate();
         self.load_instruments().await?;
 
         // Fail fast if Aster explicitly reports hedge (dual-side) mode, which is incompatible with
@@ -985,6 +1012,7 @@ impl ExecutionClient for AsterExecutionClient {
         let balance_refresh = Arc::clone(&self.balance_refresh);
         let account_id = self.core.account_id;
         let treat_expired_as_canceled = self.config.treat_expired_as_canceled;
+        let ws_heartbeat_secs = self.config.ws_heartbeat_secs;
         let clock = self.clock;
         let cancel = self.cancellation_token.clone();
 
@@ -998,6 +1026,7 @@ impl ExecutionClient for AsterExecutionClient {
                 balance_refresh,
                 account_id,
                 treat_expired_as_canceled,
+                ws_heartbeat_secs,
                 clock,
                 cancel,
             )
@@ -1018,6 +1047,7 @@ impl ExecutionClient for AsterExecutionClient {
             );
         }
         self.cancellation_token.cancel();
+        self.balance_refresh.invalidate();
         let handles: Vec<_> = self.tasks.lock().drain(..).collect();
         let had_tasks = !handles.is_empty();
         for handle in handles {
@@ -1109,6 +1139,22 @@ impl ExecutionClient for AsterExecutionClient {
         Ok(())
     }
 
+    fn submit_order_list(&self, cmd: SubmitOrderList) -> anyhow::Result<()> {
+        let reason = "Aster Futures V3 execution does not support contingent order lists";
+        for init in cmd.order_inits {
+            if let Ok(order) = self.core.cache().try_order_owned(&init.client_order_id) {
+                self.emitter.emit_order_denied(&order, reason);
+            } else if let Ok(order) =
+                OrderAny::from_events(vec![nautilus_model::events::OrderEventAny::Initialized(
+                    init,
+                )])
+            {
+                self.emitter.emit_order_denied(&order, reason);
+            }
+        }
+        Ok(())
+    }
+
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
         let reason = "Aster Futures V3 does not support order modification; cancel and resubmit";
         log::warn!("{reason} (client_order_id={})", cmd.client_order_id);
@@ -1130,6 +1176,13 @@ impl ExecutionClient for AsterExecutionClient {
                 self.clock.get_time_ns(),
                 Some(cmd.command_id),
             );
+        }
+        Ok(())
+    }
+
+    fn batch_modify_orders(&self, cmd: BatchModifyOrders) -> anyhow::Result<()> {
+        for modify in cmd.modifies {
+            self.modify_order(modify)?;
         }
         Ok(())
     }
@@ -1210,6 +1263,13 @@ impl ExecutionClient for AsterExecutionClient {
             }
         });
 
+        Ok(())
+    }
+
+    fn batch_cancel_orders(&self, cmd: BatchCancelOrders) -> anyhow::Result<()> {
+        for cancel in cmd.cancels {
+            self.cancel_order(cancel)?;
+        }
         Ok(())
     }
 
@@ -1655,20 +1715,29 @@ async fn run_user_stream_loop(
     balance_refresh: Arc<BalanceRefreshCoordinator>,
     account_id: AccountId,
     treat_expired_as_canceled: bool,
+    ws_heartbeat_secs: u64,
     clock: &'static AtomicTime,
     cancel: CancellationToken,
 ) {
+    // Cover the full silent-TCP-blackhole detection interval (`3 * ws_heartbeat_secs`) plus
+    // overlap so fills occurring before heartbeat timeout fires are never missed.
+    let silent_drop_window_ms = (ws_heartbeat_secs.saturating_mul(3) as i64)
+        .saturating_mul(1_000)
+        .saturating_add(RECONNECT_TRADE_OVERLAP_MS);
+
     let mut session = Some(initial_session);
     let mut backoff_secs = RECONNECT_BACKOFF_INITIAL_SECS;
-    let mut outage_started_ms: Option<i64> = None;
+    let mut pending_reconcile_since_ms: Option<i64> = None;
+    let mut reconcile_retry_delay_secs = RECONNECT_BACKOFF_INITIAL_SECS;
 
     loop {
         let Some(mut active_session) = session.take() else {
             if cancel.is_cancelled() {
                 break;
             }
-            let drop_ms = *outage_started_ms
-                .get_or_insert_with(|| (clock.get_time_ns().as_u64() / 1_000_000) as i64);
+            let now_ms = (clock.get_time_ns().as_u64() / 1_000_000) as i64;
+            let since_ms = *pending_reconcile_since_ms
+                .get_or_insert_with(|| now_ms.saturating_sub(silent_drop_window_ms));
 
             tokio::select! {
                 () = cancel.cancelled() => break,
@@ -1679,18 +1748,27 @@ async fn run_user_stream_loop(
                 Ok(new_session) => {
                     log::info!("Aster user data stream reconnected; running gap reconciliation");
                     backoff_secs = RECONNECT_BACKOFF_INITIAL_SECS;
-                    reconcile_after_reconnect(
+                    balance_refresh.invalidate();
+                    if reconcile_after_reconnect(
                         &http,
                         &emitter,
                         &instruments,
                         &balance_refresh,
                         account_id,
                         treat_expired_as_canceled,
-                        drop_ms.saturating_sub(RECONNECT_TRADE_OVERLAP_MS),
+                        since_ms,
                         clock,
                     )
-                    .await;
-                    outage_started_ms = None;
+                    .await
+                    {
+                        pending_reconcile_since_ms = None;
+                        reconcile_retry_delay_secs = RECONNECT_BACKOFF_INITIAL_SECS;
+                    } else {
+                        log::warn!(
+                            "Aster reconnect gap reconciliation incomplete; retaining window from \
+                             {since_ms}ms for retry"
+                        );
+                    }
                     session = Some(new_session);
                 }
                 Err(e) => {
@@ -1708,11 +1786,41 @@ async fn run_user_stream_loop(
         keepalive.tick().await;
 
         loop {
+            let retry_sleep = async {
+                if pending_reconcile_since_ms.is_some() {
+                    tokio::time::sleep(Duration::from_secs(reconcile_retry_delay_secs)).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+
             tokio::select! {
                 () = cancel.cancelled() => {
                     active_session.close().await;
                     stream_client.release_listen_key().await;
                     return;
+                }
+                () = retry_sleep => {
+                    if let Some(since_ms) = pending_reconcile_since_ms {
+                        if reconcile_after_reconnect(
+                            &http,
+                            &emitter,
+                            &instruments,
+                            &balance_refresh,
+                            account_id,
+                            treat_expired_as_canceled,
+                            since_ms,
+                            clock,
+                        )
+                        .await
+                        {
+                            pending_reconcile_since_ms = None;
+                            reconcile_retry_delay_secs = RECONNECT_BACKOFF_INITIAL_SECS;
+                        } else {
+                            reconcile_retry_delay_secs =
+                                (reconcile_retry_delay_secs * 2).min(RECONNECT_BACKOFF_MAX_SECS);
+                        }
+                    }
                 }
                 _ = keepalive.tick() => {
                     if let Err(e) = stream_client.keepalive().await {
@@ -1816,8 +1924,9 @@ async fn run_user_stream_loop(
                         Some(AsterUserWsMessage::AccountConfigUpdate) => {}
                         Some(AsterUserWsMessage::ListenKeyExpired) => {
                             log::warn!("Aster user data listenKeyExpired; reconnecting with fresh key");
-                            outage_started_ms.get_or_insert_with(|| {
-                                (clock.get_time_ns().as_u64() / 1_000_000) as i64
+                            pending_reconcile_since_ms.get_or_insert_with(|| {
+                                let now_ms = (clock.get_time_ns().as_u64() / 1_000_000) as i64;
+                                now_ms.saturating_sub(silent_drop_window_ms)
                             });
                             break;
                         }
@@ -1826,8 +1935,9 @@ async fn run_user_stream_loop(
                         }
                         None => {
                             log::warn!("Aster user data stream closed; reconnecting");
-                            outage_started_ms.get_or_insert_with(|| {
-                                (clock.get_time_ns().as_u64() / 1_000_000) as i64
+                            pending_reconcile_since_ms.get_or_insert_with(|| {
+                                let now_ms = (clock.get_time_ns().as_u64() / 1_000_000) as i64;
+                                now_ms.saturating_sub(silent_drop_window_ms)
                             });
                             break;
                         }
@@ -1844,6 +1954,7 @@ async fn run_user_stream_loop(
     }
 }
 
+/// Runs post-reconnect gap recovery and returns `true` only when every source completed cleanly.
 #[expect(clippy::too_many_arguments)]
 async fn reconcile_after_reconnect(
     http: &AsterHttpClient,
@@ -1854,45 +1965,59 @@ async fn reconcile_after_reconnect(
     treat_expired_as_canceled: bool,
     since_ms: i64,
     clock: &'static AtomicTime,
-) {
+) -> bool {
     let ts_init = clock.get_time_ns();
     let now_ms = (ts_init.as_u64() / 1_000_000) as i64;
+    let mut all_clean = true;
 
     if let Err(e) = balance_refresh
         .fetch_and_publish(http, emitter, clock)
         .await
     {
         log::warn!("Aster reconnect balance refresh failed: {e}");
+        all_clean = false;
     }
 
     let mut orders_by_id: AHashMap<i64, AsterOrder> = AHashMap::new();
     let symbols = instruments.read().symbols();
     for symbol in &symbols {
         match fetch_all_orders_window(http, symbol, since_ms, now_ms).await {
-            Ok((orders, _)) => {
+            Ok((orders, complete)) => {
+                all_clean &= complete;
                 for order in orders {
                     orders_by_id.insert(order.order_id, order);
                 }
             }
-            Err(e) => log::warn!("Aster reconnect allOrders sweep failed for {symbol}: {e}"),
+            Err(e) => {
+                log::warn!("Aster reconnect allOrders sweep failed for {symbol}: {e}");
+                all_clean = false;
+            }
         }
     }
-    if let Ok(open_orders) = http.query_open_orders(None).await {
-        for order in open_orders {
-            orders_by_id.insert(order.order_id, order);
+    match http.query_open_orders(None).await {
+        Ok(open_orders) => {
+            for order in open_orders {
+                orders_by_id.insert(order.order_id, order);
+            }
+        }
+        Err(e) => {
+            log::warn!("Aster reconnect openOrders sweep failed: {e}");
+            all_clean = false;
         }
     }
 
-    let mut fills_by_order: AHashMap<i64, Vec<FillReport>> = AHashMap::new();
+    // Collect fills with raw `(trade.time, trade.id)` for deterministic chronological replay.
+    let mut recovered_fills: Vec<(i64, i64, i64, FillReport)> = Vec::new();
     let mut missing_parent_symbols: AHashMap<i64, String> = AHashMap::new();
     for symbol in &symbols {
         let Some(ctx) = instruments.read().context_by_symbol(&Ustr::from(symbol)) else {
             continue;
         };
         match fetch_user_trades_window(http, symbol, since_ms, now_ms).await {
-            Ok((trades, _)) => {
+            Ok((trades, complete)) => {
+                all_clean &= complete;
                 for trade in &trades {
-                    if let Ok(fill) = trade.to_fill_report(
+                    match trade.to_fill_report(
                         account_id,
                         ctx.instrument_id,
                         ctx.price_precision,
@@ -1900,65 +2025,110 @@ async fn reconcile_after_reconnect(
                         ctx.settlement_currency,
                         ts_init,
                     ) {
-                        if !orders_by_id.contains_key(&trade.order_id) {
-                            missing_parent_symbols.insert(trade.order_id, symbol.clone());
+                        Ok(fill) => {
+                            if !orders_by_id.contains_key(&trade.order_id) {
+                                missing_parent_symbols.insert(trade.order_id, symbol.clone());
+                            }
+                            recovered_fills.push((trade.time, trade.id, trade.order_id, fill));
                         }
-                        fills_by_order.entry(trade.order_id).or_default().push(fill);
+                        Err(e) => {
+                            log::warn!("Failed to parse Aster reconnect fill {}: {e}", trade.id);
+                            all_clean = false;
+                        }
                     }
                 }
             }
-            Err(e) => log::warn!("Aster reconnect userTrades sweep failed for {symbol}: {e}"),
+            Err(e) => {
+                log::warn!("Aster reconnect userTrades sweep failed for {symbol}: {e}");
+                all_clean = false;
+            }
         }
     }
 
     for (order_id, symbol) in missing_parent_symbols {
-        if let Ok(parent) = http.query_order(&symbol, Some(order_id), None).await {
-            orders_by_id.insert(parent.order_id, parent);
+        match http.query_order(&symbol, Some(order_id), None).await {
+            Ok(parent) => {
+                orders_by_id.insert(parent.order_id, parent);
+            }
+            Err(e) => {
+                log::warn!("Aster reconnect parent order lookup failed for {order_id}: {e}");
+                all_clean = false;
+            }
         }
     }
 
+    let mut parsed_orders: AHashMap<i64, OrderStatusReport> = AHashMap::new();
     for (order_id, order) in &orders_by_id {
         let Some(ctx) = instruments.read().context_by_symbol(&order.symbol) else {
             continue;
         };
-        let Ok(report) = order.to_order_status_report(
+        match order.to_order_status_report(
             account_id,
             ctx.instrument_id,
             ctx.price_precision,
             ctx.size_precision,
             treat_expired_as_canceled,
             ts_init,
-        ) else {
-            continue;
-        };
-        if let Some(fills) = fills_by_order.remove(order_id) {
-            emitter.send_order_with_fills(report, fills);
-        } else {
-            emitter.send_order_status_report(report);
+        ) {
+            Ok(report) => {
+                parsed_orders.insert(*order_id, report);
+            }
+            Err(e) => {
+                log::warn!("Failed to parse Aster reconnect order {order_id}: {e}");
+                all_clean = false;
+            }
         }
     }
 
-    for fills in fills_by_order.into_values() {
-        for fill in fills {
-            emitter.send_fill_report(fill);
+    // Replay recovered fills in strict chronological order `(trade_time, trade_id)` paired with
+    // their parent OrderStatusReport so position PnL and client_order_id attribution remain exact.
+    recovered_fills.sort_by_key(|(time, trade_id, _, _)| (*time, *trade_id));
+    let mut emitted_orders: AHashSet<i64> = AHashSet::new();
+    for (_, _, order_id, fill) in recovered_fills {
+        if let Some(parent_report) = parsed_orders.get(&order_id).cloned() {
+            emitted_orders.insert(order_id);
+            emitter.send_order_with_fills(parent_report, vec![fill]);
+        } else {
+            // Retain window for retry rather than emitting an unattributed standalone fill.
+            all_clean = false;
         }
+    }
+
+    // Emit remaining orders that had no recovered fills in deterministic chronological order.
+    let mut remaining_orders: Vec<(i64, OrderStatusReport)> = parsed_orders
+        .into_iter()
+        .filter(|(id, _)| !emitted_orders.contains(id))
+        .collect();
+    remaining_orders.sort_by_key(|(id, report)| (report.ts_last, *id));
+    for (_, report) in remaining_orders {
+        emitter.send_order_status_report(report);
     }
 
     let scope = instruments.read().all();
-    if !scope.is_empty()
-        && let Ok(positions) = http.query_position_risk(None).await
-    {
-        let parsed = parse_position_snapshot(&positions, &scope, account_id, ts_init, true);
-        if parsed.clean {
-            for report in parsed.reports {
-                emitter.send_position_report(report);
+    if !scope.is_empty() {
+        match http.query_position_risk(None).await {
+            Ok(positions) => {
+                let parsed = parse_position_snapshot(&positions, &scope, account_id, ts_init, true);
+                if parsed.clean {
+                    for report in parsed.reports {
+                        emitter.send_position_report(report);
+                    }
+                } else {
+                    log::warn!(
+                        "Skipping Aster reconnect position publication due to unparseable \
+                         in-scope rows"
+                    );
+                    all_clean = false;
+                }
             }
-        } else {
-            log::warn!(
-                "Skipping Aster reconnect position publication due to unparseable in-scope rows"
-            );
+            Err(e) => {
+                log::warn!("Aster reconnect positionRisk sweep failed: {e}");
+                all_clean = false;
+            }
         }
     }
+
+    all_clean
 }
 
 #[cfg(test)]

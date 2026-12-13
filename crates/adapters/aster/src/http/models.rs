@@ -424,28 +424,34 @@ impl AsterOrder {
         report.post_only = self.is_post_only();
         report.reduce_only = self.reduce_only.unwrap_or(false);
 
-        if let Some(raw) = self
-            .stop_price
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| self.activate_price.as_deref().filter(|s| !s.is_empty()))
+        if self.order_type == AsterOrderType::TrailingStopMarket {
+            // Aster documents that `stopPrice` is ignored on TRAILING_STOP_MARKET orders;
+            // `activatePrice` carries the trailing activation price.
+            if let Some(raw) = self.activate_price.as_deref().filter(|s| !s.is_empty())
+                && let Ok(activation) = parse_price(raw, price_precision, "activatePrice")
+                && !activation.is_zero()
+            {
+                report.activation_price = Some(activation);
+            }
+            if let Some(raw) = self.price_rate.as_deref()
+                && let Ok(pct) = parse_decimal(raw, "priceRate")
+                && pct > Decimal::ZERO
+            {
+                report.trailing_offset = Some(pct * Decimal::from(100));
+                report.trailing_offset_type = Some(TrailingOffsetType::BasisPoints);
+            }
+        } else if let Some(raw) = self.stop_price.as_deref().filter(|s| !s.is_empty())
             && let Ok(trigger) = parse_price(raw, price_precision, "stopPrice")
             && !trigger.is_zero()
         {
             report.trigger_price = Some(trigger);
         }
 
-        if self.order_type.is_conditional() || report.trigger_price.is_some() {
-            report.trigger_type = Some(parse_aster_trigger_type(self.working_type.as_deref()));
-        }
-
-        if self.order_type == AsterOrderType::TrailingStopMarket
-            && let Some(raw) = self.price_rate.as_deref()
-            && let Ok(pct) = parse_decimal(raw, "priceRate")
-            && pct > Decimal::ZERO
+        if self.order_type.is_conditional()
+            || report.trigger_price.is_some()
+            || report.activation_price.is_some()
         {
-            report.trailing_offset = Some(pct * Decimal::from(100));
-            report.trailing_offset_type = Some(TrailingOffsetType::BasisPoints);
+            report.trigger_type = Some(parse_aster_trigger_type(self.working_type.as_deref()));
         }
 
         if report.filled_qty.as_decimal() > Decimal::ZERO
@@ -905,11 +911,12 @@ mod tests {
             .unwrap();
         assert_eq!(report.order_type, OrderType::TrailingStopMarket);
         assert_eq!(report.trigger_type, Some(TriggerType::LastPrice));
-        assert!(report.trigger_price.is_some());
+        assert_eq!(report.trigger_price, None);
+        assert_eq!(report.activation_price, Some(Price::from("9020.00")));
         assert_eq!(
             report.trailing_offset_type,
             Some(TrailingOffsetType::BasisPoints)
         );
-        assert!(report.trailing_offset.is_some_and(|v| v > Decimal::ZERO));
+        assert_eq!(report.trailing_offset, Some(Decimal::from(30)));
     }
 }
