@@ -6910,3 +6910,94 @@ async fn test_production_shutdown_waits_for_busy_account_pass_before_release() {
     assert_eq!(proof["dms_release"]["acknowledged"], true);
     assert_eq!(rest.writes(), 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reconciliation_handles_38_digit_average_entry_price() {
+    let journal = JournalPath::new("high-prec-avg-entry");
+    let rest = MockRest::start().await;
+    rest.set_create_answer("<production-ioc>");
+    let private = MockPrivate::start(Venue::Ack).await;
+    let mut harness = build_harness(&rest, &private, production_config(&journal));
+    harness.client.start().unwrap();
+    harness.client.connect().await.unwrap();
+    production_entry(&mut harness).await;
+
+    {
+        let mut positions = rest.state.positions.lock().unwrap();
+        assert_eq!(positions.len(), 1);
+        positions[0] = positions[0].replace(
+            r#""averageEntryPrice":"227.50""#,
+            r#""averageEntryPrice":"130.15328556806550665301944728761514841""#,
+        );
+    }
+
+    let expected_avg =
+        rust_decimal::Decimal::from_str_exact("130.1532855680655066530194473").unwrap();
+    wait_until(
+        &mut harness,
+        "rounded averageEntryPrice reconciled",
+        |client, _| {
+            client.last_judgment().is_some_and(|j| j.is_clean())
+                && client.last_reading().is_some_and(|r| {
+                    r.positions
+                        .iter()
+                        .any(|p| p.average_entry_price == Some(expected_avg))
+                })
+        },
+    )
+    .await;
+
+    // Reconnect must also pass verify_production_dms_baseline() with the 38-digit averageEntryPrice.
+    private.disconnect();
+    wait_until(
+        &mut harness,
+        "reconnected with 38-digit averageEntryPrice",
+        |client, _| {
+            private.connection_count() >= 2
+                && switch_frames(&private).len() >= 2
+                && client.last_judgment().is_some_and(|j| j.is_clean())
+        },
+    )
+    .await;
+
+    let _ = harness.client.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reconnect_before_dms_confirmation_does_not_reset_backoff() {
+    let journal = JournalPath::new("dms-backoff");
+    let rest = MockRest::start().await;
+    rest.set_create_answer("<production-ioc>");
+    let private = MockPrivate::start(Venue::Ack).await;
+    let mut harness = build_harness(&rest, &private, production_config(&journal));
+    harness.client.start().unwrap();
+    harness.client.connect().await.unwrap();
+    production_entry(&mut harness).await;
+
+    // Foreign position causes verify_production_dms_baseline() to fail before DMS confirmation.
+    rest.state
+        .positions
+        .lock()
+        .unwrap()
+        .push(api_position("0.01").replace(NVDA_MARKET, "TSLA-USD.P"));
+    private.disconnect();
+
+    wait_until(&mut harness, "second connection attempt", |_, _| {
+        private.connection_count() >= 2
+    })
+    .await;
+    let t2 = std::time::Instant::now();
+
+    wait_until(&mut harness, "third connection attempt", |_, _| {
+        private.connection_count() >= 3
+    })
+    .await;
+    let elapsed = t2.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(1_800),
+        "failed pre-DMS reconnect must preserve exponential backoff (2s+ delay), got {elapsed:?}"
+    );
+    assert_eq!(switch_frames(&private).len(), 1);
+
+    let _ = harness.client.disconnect().await;
+}

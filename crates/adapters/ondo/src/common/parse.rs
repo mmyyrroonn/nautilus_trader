@@ -179,6 +179,75 @@ pub fn parse_decimal(value: &str, field: &str) -> anyhow::Result<Decimal> {
         .with_context(|| format!("`{field}` value `{value}` is not an exact decimal"))
 }
 
+/// Parses a derived wire decimal string, rounding half-away-from-zero to 28 significant digits
+/// when the venue emits more fractional precision than [`Decimal`] holds exactly.
+///
+/// Exact values pass through [`Decimal::from_str_exact`] unchanged. Overflowing lexemes must still
+/// satisfy strict base-10 decimal grammar without `f64` or scientific notation.
+///
+/// # Errors
+///
+/// Returns an error if `value` is not a valid base-10 decimal string or if its integer part
+/// exceeds 28 significant digits.
+pub fn parse_rounded_decimal(value: &str, field: &str) -> anyhow::Result<Decimal> {
+    let (negative, unsigned) = match value.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, value),
+    };
+    let (int_part, frac_part_opt) = match unsigned.split_once('.') {
+        Some((int_part, frac_part)) => (int_part, Some(frac_part)),
+        None => (unsigned, None),
+    };
+    ensure!(
+        !int_part.is_empty()
+            && int_part.bytes().all(|b| b.is_ascii_digit())
+            && frac_part_opt.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit())),
+        "`{field}` value `{value}` is not a valid decimal"
+    );
+
+    if let Ok(exact) = Decimal::from_str_exact(value) {
+        return Ok(exact);
+    }
+
+    let Some(frac_part) = frac_part_opt else {
+        anyhow::bail!("`{field}` value `{value}` is not a valid decimal");
+    };
+
+    let sig_int = int_part.trim_start_matches('0');
+    ensure!(
+        sig_int.len() <= 28,
+        "`{field}` value `{value}` exceeds 28 integer digits"
+    );
+
+    let scale = 28 - sig_int.len();
+    ensure!(
+        frac_part.len() > scale,
+        "`{field}` value `{value}` is not a valid decimal"
+    );
+
+    let sign = if negative { "-" } else { "" };
+    let int_display = if sig_int.is_empty() { "0" } else { sig_int };
+    let truncated_str = if scale > 0 {
+        format!("{sign}{int_display}.{}", &frac_part[..scale])
+    } else {
+        format!("{sign}{int_display}")
+    };
+    let truncated = Decimal::from_str_exact(&truncated_str)
+        .with_context(|| format!("`{field}` value `{value}` is not a valid decimal"))?;
+
+    if frac_part.as_bytes()[scale] >= b'5' {
+        let step = Decimal::new(1, scale as u32);
+        let rounded = if negative {
+            truncated.checked_sub(step)
+        } else {
+            truncated.checked_add(step)
+        };
+        rounded.with_context(|| format!("`{field}` value `{value}` overflowed during rounding"))
+    } else {
+        Ok(truncated)
+    }
+}
+
 /// Parses a price step (tick size) from a wire decimal string.
 ///
 /// The precision of the returned [`Price`] is the scale the venue declared for the increment
@@ -329,5 +398,44 @@ mod tests {
     fn test_parse_increments_reject_non_positive_values(#[case] value: &str) {
         assert!(parse_price_increment(value, "quoteIncrement").is_err());
         assert!(parse_quantity_increment(value, "baseIncrement").is_err());
+    }
+
+    #[rstest]
+    fn test_parse_rounded_decimal_passthrough_and_high_precision_rounding() {
+        assert_eq!(
+            parse_rounded_decimal("130.06", "averageEntryPrice")
+                .unwrap()
+                .to_string(),
+            "130.06"
+        );
+        assert_eq!(
+            parse_rounded_decimal(
+                "130.15328556806550665301944728761514841",
+                "averageEntryPrice"
+            )
+            .unwrap()
+            .to_string(),
+            "130.1532855680655066530194473"
+        );
+        assert_eq!(
+            parse_rounded_decimal("-0.000023702373955322580120738856244065276621", "rate")
+                .unwrap()
+                .to_string(),
+            "-0.0000237023739553225801207389"
+        );
+    }
+
+    #[rstest]
+    #[case::scientific("1e-3")]
+    #[case::hex("0x10")]
+    #[case::empty("")]
+    #[case::leading_dot(".5")]
+    #[case::trailing_dot("5.")]
+    #[case::leading_plus_short("+5")]
+    #[case::leading_plus("+130.15328556806550665301944728761514841")]
+    #[case::integer_29_digits("99999999999999999999999999999")]
+    #[case::integer_29_digits_with_frac("12345678901234567890123456789.5")]
+    fn test_parse_rounded_decimal_rejects_invalid_lexemes(#[case] value: &str) {
+        assert!(parse_rounded_decimal(value, "averageEntryPrice").is_err());
     }
 }

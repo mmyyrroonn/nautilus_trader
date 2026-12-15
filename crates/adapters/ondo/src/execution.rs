@@ -4903,7 +4903,10 @@ impl OndoAccountRuntime {
                 .get("averageEntryPrice")
                 .and_then(serde_json::Value::as_str)
             {
-                Some(price) => Some(balance_member(price, "averageEntryPrice")?),
+                Some(price) => Some(crate::common::parse::parse_rounded_decimal(
+                    price,
+                    "averageEntryPrice",
+                )?),
                 None => None,
             };
 
@@ -7419,7 +7422,7 @@ fn funding_payment(fee: &OndoApiFundingFee) -> anyhow::Result<FundingPayment> {
         amount: balance_member(fee.amount(), "amount")?,
         rate: fee
             .rate()
-            .map(|rate| balance_member(rate, "rate"))
+            .map(|rate| crate::common::parse::parse_rounded_decimal(rate, "rate"))
             .transpose()?,
         position_size: fee
             .position_size()
