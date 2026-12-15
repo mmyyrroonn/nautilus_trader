@@ -5704,3 +5704,37 @@ async fn test_duplicate_buffered_fill_before_ack_is_deduplicated_and_flushed_onc
         OndoFillApplication::Duplicate,
     );
 }
+
+#[tokio::test]
+async fn test_position_report_rounds_high_precision_average_entry_price() {
+    let mock = MockServer::start(vec![Reply::ok(envelope(
+        r#"[{"market":"NVDA-USD.P","direction":"long","netQuantity":"1.954","averageEntryPrice":"130.15328556806550665301944728761514841","usedMargin":"84.77","unrealizedPnl":"0.00","markPrice":"130.15","liquidationPrice":"100.00","bankruptcyPrice":"95.00","maintenanceMargin":"4.24","notionalValue":"254.32","leverage":"3.0","netFundingSinceNeutral":"0.00","returnOnEquity":"0.00"}]"#,
+    ))])
+    .await;
+    let harness = build_harness(&mock, sandbox_config());
+    let cmd = GeneratePositionStatusReports::new(
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let reports = harness
+        .client
+        .generate_position_status_reports(&cmd)
+        .await
+        .expect("38-digit averageEntryPrice rounds cleanly");
+
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].quantity, Quantity::from("1.954"));
+    assert_eq!(
+        reports[0].avg_px_open,
+        Some(
+            rust_decimal::Decimal::from_str_exact("130.1532855680655066530194473")
+                .expect("rounded decimal")
+        ),
+    );
+}

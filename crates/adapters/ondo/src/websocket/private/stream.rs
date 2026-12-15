@@ -72,6 +72,7 @@ use crate::{
     execution::{OndoAccountRuntime, OndoStreamIngestion},
     reconciliation::{
         DeadMansSwitchMessage, DeadMansSwitchState, MetadataValidity, ReconciliationState,
+        RecoveryPassRefusal,
     },
     signing::sign_ws,
     websocket::{
@@ -589,12 +590,15 @@ impl PrivateTransportState {
 
             match self.connect_once().await {
                 Ok((reader, client)) => {
-                    backoff.reset();
                     self.diagnostics.record_connected();
                     *self.active.lock() = Some(Arc::clone(&client));
 
-                    self.serve_connection(&mut session, reader, &client, &mut passes, &mut wake_rx)
+                    let established = self
+                        .serve_connection(&mut session, reader, &client, &mut passes, &mut wake_rx)
                         .await;
+                    if established {
+                        backoff.reset();
+                    }
 
                     // Cleared before the disconnect, so a release that arrives mid-teardown finds
                     // no connection rather than a dead one.
@@ -651,6 +655,9 @@ impl PrivateTransportState {
     }
 
     /// Serves one connection from the login to its end.
+    ///
+    /// Returns `true` only once the session actually became established (report subscriptions
+    /// acknowledged, plus DMS switch confirmation in trading mode).
     async fn serve_connection(
         &self,
         session: &mut OndoPrivateSession,
@@ -658,7 +665,7 @@ impl PrivateTransportState {
         client: &WebSocketClient,
         passes: &mut JoinSet<()>,
         wake_rx: &mut mpsc::UnboundedReceiver<()>,
-    ) {
+    ) -> bool {
         let heartbeat = Duration::from_secs(self.heartbeat_secs);
         let idle = Duration::from_secs(ONDO_WS_IDLE_TIMEOUT_SECS);
         let reconcile = Duration::from_secs(self.account.reconcile_interval_secs().max(1));
@@ -684,6 +691,7 @@ impl PrivateTransportState {
             tokio::time::Instant::now() + Duration::from_secs(ONDO_WS_LOGIN_TIMEOUT_SECS);
 
         let mut logged_in = false;
+        let mut established = false;
         let mut initial_reconciliation_started = false;
 
         // A recovery is a decision to read the account rather than a socket coming up - but a
@@ -695,20 +703,20 @@ impl PrivateTransportState {
 
         for action in session.on_connected().actions {
             if !self.send_action(client, action).await {
-                return;
+                return established;
             }
         }
 
         loop {
             tokio::select! {
-                () = self.cancellation.cancelled() => return,
+                () = self.cancellation.cancelled() => return established,
                 () = tokio::time::sleep_until(idle_deadline) => {
                     log::warn!(
                         "Ondo private WebSocket received no frame for {ONDO_WS_IDLE_TIMEOUT_SECS}s; \
                          reconnecting",
                     );
 
-                    return;
+                    return established;
                 }
                 () = tokio::time::sleep_until(login_deadline), if !logged_in => {
                     let reason = format!(
@@ -722,13 +730,13 @@ impl PrivateTransportState {
                         permanent: false,
                     });
 
-                    return;
+                    return established;
                 }
                 _ = heartbeat_tick.tick() => {
                     let action = session.heartbeat();
 
                     if !self.send_action(client, action).await {
-                        return;
+                        return established;
                     }
                 }
                 Some(()) = wake_rx.recv() => {
@@ -748,7 +756,7 @@ impl PrivateTransportState {
                 _ = metadata_tick.tick() => self.spawn_metadata_refresh(passes),
                 _ = renewal_tick.tick() => {
                     if !self.renew_switch(client).await {
-                        return;
+                        return established;
                     }
                 }
                 message = reader.next() => {
@@ -757,7 +765,7 @@ impl PrivateTransportState {
                     let text = match classify_frame(message) {
                         Inbound::Text(text) => text,
                         Inbound::Ignore => continue,
-                        Inbound::End => return,
+                        Inbound::End => return established,
                     };
 
                     self.diagnostics.record_frame_received();
@@ -781,13 +789,20 @@ impl PrivateTransportState {
                         }
 
                         if self.apply_event(event).await {
-                            return;
+                            return established;
                         }
+                    }
+
+                    if session.is_established()
+                        && (!self.mode.arms_the_switch()
+                            || self.account.dead_mans_switch_permits_orders())
+                    {
+                        established = true;
                     }
 
                     for action in outcome.actions {
                         if !self.send_action(client, action).await {
-                            return;
+                            return established;
                         }
                     }
 
@@ -1155,7 +1170,11 @@ impl PrivateTransportState {
                 Err(error) => {
                     // A pass that could not claim the account is another pass running, not a
                     // failure: the account states its own reason and nothing is lost.
-                    log::debug!("Ondo account reconciliation did not conclude: {error}");
+                    if error.downcast_ref::<RecoveryPassRefusal>().is_some() {
+                        log::debug!("Ondo account reconciliation did not conclude: {error}");
+                    } else {
+                        log::warn!("Ondo account reconciliation did not conclude: {error}");
+                    }
                     diagnostics.record(PrivateRecord::ReconciliationFailed {
                         reason: error.to_string(),
                     });

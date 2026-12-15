@@ -503,10 +503,10 @@ impl OndoExecutionClientConfig {
                 .as_ref()
                 .is_none_or(|v| v.trim().is_empty())
             || !(1..=30).contains(&self.dms_timeout_secs)
-            || self.reconcile_interval_secs != 1
+            || !(1..=10).contains(&self.reconcile_interval_secs)
         {
             return Err(fail(
-                "continuous execution requires identity, run token, durable journal, 1-30-second DMS and one-second reconciliation",
+                "continuous execution requires identity, run token, durable journal, 1-30-second DMS and 1-10-second reconciliation",
             ));
         }
         self.continuous_execution
@@ -630,6 +630,34 @@ mod tests {
                 .continuous_execution
                 .is_none()
         );
+    }
+
+    #[rstest]
+    #[case::one_second(1, true)]
+    #[case::five_seconds(5, true)]
+    #[case::ten_seconds(10, true)]
+    #[case::zero_seconds(0, false)]
+    #[case::eleven_seconds(11, false)]
+    fn test_continuous_reconcile_interval_bounds(#[case] secs: u64, #[case] expected_ok: bool) {
+        let limits: OndoContinuousExecutionConfig = serde_json::from_value(serde_json::json!({
+            "instrument_ids": ["BTC-USD-PERP.ONDO"],
+            "max_notional_per_order_usd": "100", "max_gross_exposure_usd": "500",
+            "min_available_margin_usdc": "25", "max_live_orders": 4,
+            "max_requests_per_second": 1, "max_unresolved_orders": 1,
+        }))
+        .unwrap();
+        let config = OndoExecutionClientConfig {
+            environment: OndoEnvironment::Production,
+            account_id: Some(AccountId::from("ONDO-TEST")),
+            expected_venue_account_id: Some("synthetic".into()),
+            diagnostics_run_id: Some("continuous-test".into()),
+            journal_path: Some("never-opened-by-validation.json".into()),
+            allow_production_orders: true,
+            reconcile_interval_secs: secs,
+            continuous_execution: Some(limits),
+            ..Default::default()
+        };
+        assert_eq!(config.validate().is_ok(), expected_ok);
     }
 
     #[rstest]
