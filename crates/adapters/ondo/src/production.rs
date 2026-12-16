@@ -219,6 +219,7 @@ pub(crate) struct ProductionEvidence {
     pub available_margin_usdc: Option<Decimal>,
     pub funding_accounted_usdc: Option<Decimal>,
     pub quotes: BTreeMap<InstrumentId, QuoteTick>,
+    pub disconnected_quotes: BTreeSet<InstrumentId>,
     pub orders: BTreeMap<String, (Decimal, bool, Option<String>)>,
     pub unknown: usize,
 }
@@ -1625,6 +1626,7 @@ mod tests {
                     available_margin_usdc: Some(Decimal::from(25)),
                     funding_accounted_usdc: Some(Decimal::ZERO),
                     quotes: BTreeMap::new(),
+                    disconnected_quotes: BTreeSet::new(),
                     orders: BTreeMap::new(),
                     unknown: 0,
                 })
@@ -2003,6 +2005,7 @@ mod tests {
                     available_margin_usdc: Some(Decimal::from(25)),
                     funding_accounted_usdc: Some(Decimal::ZERO),
                     quotes: BTreeMap::new(),
+                    disconnected_quotes: BTreeSet::new(),
                     orders: BTreeMap::new(),
                     unknown: 0,
                 })
@@ -2280,6 +2283,7 @@ mod tests {
                     available_margin_usdc: Some(Decimal::from(25)),
                     funding_accounted_usdc: Some(Decimal::ZERO),
                     quotes: BTreeMap::new(),
+                    disconnected_quotes: BTreeSet::new(),
                     orders: BTreeMap::new(),
                     unknown: 0,
                 })

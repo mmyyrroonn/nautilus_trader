@@ -38,11 +38,12 @@ use nautilus_common::{
         DataEvent, ExecutionEvent,
         execution::{CancelOrder, SubmitOrder},
     },
+    msgbus::{self, switchboard},
 };
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_live::ExecutionClientCore;
 use nautilus_model::{
-    data::QuoteTick,
+    data::{InstrumentStatus, QuoteTick},
     enums::{AccountType, OmsType, OrderSide, OrderType, TimeInForce},
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId},
     orders::{Order, OrderAny, builder::OrderTestBuilder},
@@ -1154,5 +1155,178 @@ async fn continuous_local_cancel_guard_refusal_emits_cancel_rejected() {
 
     // Once the 1-second application rate window clears, disconnect cancels the resting order cleanly.
     tokio::time::sleep(Duration::from_millis(1100)).await;
+    harness.client.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn continuous_resting_quote_admitted_and_evicted_on_feed_disconnect() {
+    let journal = Journal::new();
+    let venue = Venue::start().await;
+    let mut harness = harness(&venue, configuration(&journal));
+    connect(&mut harness).await;
+
+    let nvda = InstrumentId::from(NVDA);
+    let initial_at = now();
+    let resting_quote = QuoteTick::new(
+        nvda,
+        Price::from("227.49"),
+        Price::from("227.50"),
+        Quantity::from("10.00"),
+        Quantity::from("10.00"),
+        initial_at,
+        initial_at,
+    );
+    harness.cache.borrow_mut().add_quote(resting_quote).unwrap();
+    msgbus::publish_quote(switchboard::get_quotes_topic(nvda), &resting_quote);
+
+    // Wait past the legacy 2s threshold while topOfBooksPerps rests unchanged.
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+
+    fn submit_existing(harness: &Harness, order: &OrderAny) {
+        harness
+            .cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        harness
+            .client
+            .submit_order(SubmitOrder::new(
+                order.trader_id(),
+                Some(ClientId::from("ONDO-EXEC")),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                order.init_event().clone(),
+                None,
+                None,
+                None,
+                UUID4::new(),
+                now(),
+                None,
+            ))
+            .unwrap();
+    }
+
+    let resting_order = order("resting-gt-2s", NVDA, "0.05", false, false);
+    submit_existing(&harness, &resting_order);
+    settled(&mut harness, "resting-gt-2s", "0.05").await;
+    ready(&mut harness).await;
+    assert_eq!(venue.writes().len(), 1);
+
+    // Public WS disconnect must immediately invalidate the cached pre-disconnect quote.
+    let disconn_at = now();
+    let disconnected = InstrumentStatus::new(
+        nvda,
+        nautilus_model::enums::MarketStatusAction::None,
+        disconn_at,
+        disconn_at,
+        Some(ustr::Ustr::from(
+            nautilus_ondo::websocket::REASON_DISCONNECTED,
+        )),
+        None,
+        None,
+        Some(false),
+        None,
+    );
+    msgbus::publish_any(switchboard::get_instrument_status_topic(nvda), &disconnected);
+
+    let denied_order = order("denied-while-disconnected", NVDA, "0.05", true, false);
+    submit_existing(&harness, &denied_order);
+
+    let began = Instant::now();
+    loop {
+        let event = tokio::time::timeout(WAIT, harness.receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let denied = matches!(
+            &event,
+            ExecutionEvent::Order(nautilus_model::events::OrderEventAny::Denied(e))
+                if e.client_order_id == ClientOrderId::from("denied-while-disconnected")
+                    && e.reason.as_str().contains("quote is unavailable")
+        );
+        harness.events.push(event);
+        if denied {
+            break;
+        }
+        assert!(
+            began.elapsed() < WAIT,
+            "disconnected quote must be denied immediately",
+        );
+    }
+    assert_eq!(venue.writes().len(), 1);
+
+    // DepthBook snapshot_ready alone must NOT resurrect the evicted pre-disconnect topOfBooksPerps quote.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let snapshot_at = now();
+    let snapshot_ready = InstrumentStatus::new(
+        nvda,
+        nautilus_model::enums::MarketStatusAction::None,
+        snapshot_at,
+        snapshot_at,
+        Some(ustr::Ustr::from(
+            nautilus_ondo::websocket::REASON_SNAPSHOT_READY,
+        )),
+        None,
+        None,
+        Some(true),
+        None,
+    );
+    msgbus::publish_any(
+        switchboard::get_instrument_status_topic(nvda),
+        &snapshot_ready,
+    );
+
+    let still_denied_order = order("denied-after-depth-snapshot-only", NVDA, "0.05", true, false);
+    submit_existing(&harness, &still_denied_order);
+
+    let began = Instant::now();
+    loop {
+        let event = tokio::time::timeout(WAIT, harness.receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let denied = matches!(
+            &event,
+            ExecutionEvent::Order(nautilus_model::events::OrderEventAny::Denied(e))
+                if e.client_order_id == ClientOrderId::from("denied-after-depth-snapshot-only")
+                    && e.reason.as_str().contains("quote is unavailable")
+        );
+        harness.events.push(event);
+        if denied {
+            break;
+        }
+        assert!(
+            began.elapsed() < WAIT,
+            "depth snapshot_ready without a new topOfBooksPerps quote must remain denied",
+        );
+    }
+    assert_eq!(venue.writes().len(), 1);
+
+    // Reconnected topOfBooksPerps quote clears disconnect eviction and permits closing.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let fresh_at = now();
+    let reconnected_quote = QuoteTick::new(
+        nvda,
+        Price::from("227.49"),
+        Price::from("227.50"),
+        Quantity::from("10.00"),
+        Quantity::from("10.00"),
+        fresh_at,
+        fresh_at,
+    );
+    harness
+        .cache
+        .borrow_mut()
+        .add_quote(reconnected_quote)
+        .unwrap();
+    msgbus::publish_quote(switchboard::get_quotes_topic(nvda), &reconnected_quote);
+
+    let close_order = order("close-after-reconnect", NVDA, "0.05", true, false);
+    submit_existing(&harness, &close_order);
+    settled(&mut harness, "close-after-reconnect", "0.05").await;
+    ready(&mut harness).await;
+    assert_eq!(venue.writes().len(), 2);
+
     harness.client.disconnect().await.unwrap();
 }

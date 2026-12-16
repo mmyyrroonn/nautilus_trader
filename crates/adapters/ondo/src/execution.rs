@@ -137,7 +137,7 @@ use nautilus_common::{
         GenerateOrderStatusReports, GeneratePositionStatusReports, ModifyOrder, QueryOrder,
         SubmitOrder, SubmitOrderList,
     },
-    msgbus::{self, TypedHandler, switchboard},
+    msgbus::{self, ShareableMessageHandler, TypedHandler, switchboard},
 };
 use nautilus_core::{
     Params, UnixNanos,
@@ -149,8 +149,11 @@ use nautilus_live::{
 };
 use nautilus_model::{
     accounts::AccountAny,
-    data::QuoteTick,
-    enums::{LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
+    data::{InstrumentStatus, QuoteTick},
+    enums::{
+        LiquiditySide, MarketStatusAction, OmsType, OrderSide, OrderStatus, OrderType,
+        PositionSide, TimeInForce,
+    },
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, TradeId, Venue, VenueOrderId},
     instruments::Instrument,
     orders::{Order, OrderAny},
@@ -159,6 +162,7 @@ use nautilus_model::{
 };
 use parking_lot::{Mutex, RwLock};
 use rust_decimal::Decimal;
+use ustr::Ustr;
 
 use crate::{
     common::{
@@ -1772,6 +1776,7 @@ pub struct OndoExecutionClient {
     /// `disconnect` runs it instead of early-returning on the absent transport.
     last_shutdown: Option<ShutdownRecord>,
     quote_handlers: Vec<(InstrumentId, TypedHandler<QuoteTick>)>,
+    status_handlers: Vec<(InstrumentId, ShareableMessageHandler)>,
 }
 
 /// A single bounded budget shared by every phase of one shutdown.
@@ -2078,7 +2083,7 @@ impl OndoExecutionClient {
             private_reports_acked: Arc::new(AtomicBool::new(false)),
             prior_completed_fill_ids: Arc::new(RwLock::new(AHashSet::new())),
             production: production.clone(),
-            production_quotes: Arc::new(RwLock::new(BTreeMap::new())),
+            quote_book: Arc::new(RwLock::new(ProductionQuoteBook::default())),
         };
 
         // The journal is restored here - before the client exists, and therefore before anything
@@ -2092,7 +2097,7 @@ impl OndoExecutionClient {
             let journal = account.journal.clone();
             let identity = Arc::clone(&account.account_identity);
             let reports_acked = Arc::clone(&account.private_reports_acked);
-            let quotes = Arc::clone(&account.production_quotes);
+            let quote_book = Arc::clone(&account.quote_book);
             guard
                 .bind(Arc::new(move |checkpoint| {
                     let state = reporter.state.read();
@@ -2103,6 +2108,13 @@ impl OndoExecutionClient {
                         journal.write(reporter.account_id, now, &state, &machine);
                     }
                     let reports_acked = reports_acked.load(Ordering::SeqCst);
+                    let (quotes, disconnected_quotes) = {
+                        let book = quote_book.read();
+                        (
+                            book.quotes.clone(),
+                            book.disconnected_at.keys().copied().collect(),
+                        )
+                    };
                     Ok(crate::production::ProductionEvidence {
                         ready: matches!(machine.admission(now), Admission::Granted { .. })
                             && machine.reading_is_fresh(now)
@@ -2144,7 +2156,8 @@ impl OndoExecutionClient {
                             })
                             .collect(),
                         unknown: machine.unknown_submissions().len(),
-                        quotes: quotes.read().clone(),
+                        quotes,
+                        disconnected_quotes,
                     })
                 }))
                 .map_err(anyhow::Error::msg)?;
@@ -2168,25 +2181,50 @@ impl OndoExecutionClient {
             tasks: TaskGroup::new(),
             last_shutdown: None,
             quote_handlers: Vec::new(),
+            status_handlers: Vec::new(),
         })
     }
 
+    fn live_cached_quote(&self, id: &InstrumentId) -> Option<QuoteTick> {
+        let quote = self.core.cache().quote(id).copied()?;
+        if self
+            .account
+            .quote_book
+            .read()
+            .disconnected_at
+            .get(id)
+            .is_some_and(|disconn_ts| quote.ts_init <= *disconn_ts)
+        {
+            return None;
+        }
+        Some(quote)
+    }
+
     fn observe_native_quotes(&mut self) {
-        if !self.quote_handlers.is_empty() {
+        if !self.quote_handlers.is_empty() || !self.status_handlers.is_empty() {
             return;
         }
         let Some(limits) = &self.config.continuous_execution else {
             return;
         };
         for instrument in &limits.instrument_ids {
-            let quotes = Arc::clone(&self.account.production_quotes);
+            let quote_book = Arc::clone(&self.account.quote_book);
             let handler = TypedHandler::from(move |quote: &QuoteTick| {
-                let mut quotes = quotes.write();
-                if quotes
+                let mut book = quote_book.write();
+                if book
+                    .disconnected_at
+                    .get(&quote.instrument_id)
+                    .is_some_and(|disconn_ts| quote.ts_init <= *disconn_ts)
+                {
+                    return;
+                }
+                book.disconnected_at.remove(&quote.instrument_id);
+                if book
+                    .quotes
                     .get(&quote.instrument_id)
                     .is_none_or(|previous| previous.ts_init <= quote.ts_init)
                 {
-                    quotes.insert(quote.instrument_id, *quote);
+                    book.quotes.insert(quote.instrument_id, *quote);
                 }
             });
             // DataEngine publishes this topic after storing the real native quote in Cache.
@@ -2197,12 +2235,47 @@ impl OndoExecutionClient {
                 Some(10),
             );
             self.quote_handlers.push((*instrument, handler));
+
+            let quote_book = Arc::clone(&self.account.quote_book);
+            let status_handler =
+                ShareableMessageHandler::from_typed(move |status: &InstrumentStatus| {
+                    if status.action != MarketStatusAction::None {
+                        return;
+                    }
+                    if status.reason == Some(Ustr::from(crate::websocket::REASON_DISCONNECTED)) {
+                        let mut book = quote_book.write();
+                        if book
+                            .quotes
+                            .get(&status.instrument_id)
+                            .is_some_and(|q| q.ts_init > status.ts_init)
+                        {
+                            return;
+                        }
+                        book.disconnected_at
+                            .entry(status.instrument_id)
+                            .and_modify(|ts| *ts = (*ts).max(status.ts_init))
+                            .or_insert(status.ts_init);
+                        book.quotes.remove(&status.instrument_id);
+                    }
+                });
+            msgbus::subscribe_any(
+                switchboard::get_instrument_status_topic(*instrument).into(),
+                status_handler.clone(),
+                Some(10),
+            );
+            self.status_handlers.push((*instrument, status_handler));
         }
     }
 
     fn stop_observing_quotes(&mut self) {
         for (instrument, handler) in self.quote_handlers.drain(..) {
             msgbus::unsubscribe_quotes(switchboard::get_quotes_topic(instrument).into(), &handler);
+        }
+        for (instrument, handler) in self.status_handlers.drain(..) {
+            msgbus::unsubscribe_any(
+                switchboard::get_instrument_status_topic(instrument).into(),
+                &handler,
+            );
         }
     }
 
@@ -3230,7 +3303,13 @@ pub struct OndoAccountRuntime {
     /// incremental pagination watermark for subsequent passes.
     prior_completed_fill_ids: Arc<RwLock<AHashSet<String>>>,
     production: Option<Arc<crate::production::ProductionAuthority>>,
-    production_quotes: Arc<RwLock<BTreeMap<InstrumentId, QuoteTick>>>,
+    quote_book: Arc<RwLock<ProductionQuoteBook>>,
+}
+
+#[derive(Debug, Default)]
+struct ProductionQuoteBook {
+    quotes: BTreeMap<InstrumentId, QuoteTick>,
+    disconnected_at: BTreeMap<InstrumentId, UnixNanos>,
 }
 
 /// An exclusively owned, read account pass awaiting publication and checkpoint.
@@ -5746,17 +5825,25 @@ impl ExecutionClient for OndoExecutionClient {
                 );
                 return Ok(());
             }
-            *self.account.production_quotes.write() = guard
-                .instrument_ids()
-                .iter()
-                .filter_map(|id| {
-                    self.core
-                        .cache()
-                        .quote(id)
-                        .copied()
-                        .map(|quote| (*id, quote))
-                })
-                .collect();
+            {
+                let cache = self.core.cache();
+                let mut book = self.account.quote_book.write();
+                book.quotes.clear();
+                for id in guard.instrument_ids() {
+                    let Some(quote) = cache.quote(&id).copied() else {
+                        continue;
+                    };
+                    if book
+                        .disconnected_at
+                        .get(&id)
+                        .is_some_and(|disconn_ts| quote.ts_init <= *disconn_ts)
+                    {
+                        continue;
+                    }
+                    book.disconnected_at.remove(&id);
+                    book.quotes.insert(id, quote);
+                }
+            }
             let minimum = self
                 .core
                 .cache()
@@ -5772,7 +5859,7 @@ impl ExecutionClient for OndoExecutionClient {
             if let Err(reason) = guard.prepare(
                 cmd.client_order_id.to_string(),
                 command.body(),
-                self.core.cache().quote(&cmd.instrument_id).copied(),
+                self.live_cached_quote(&cmd.instrument_id),
                 minimum.map(|m| m.as_decimal()),
             ) {
                 self.reporter.emitter.emit_order_denied(&order, &reason);
