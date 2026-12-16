@@ -21,6 +21,10 @@ use std::collections::VecDeque;
 
 use super::*;
 
+const CONTINUOUS_MARKET_QUOTE_MAX_AGE_NANOS: u64 = 2_000_000_000;
+const CONTINUOUS_LIMIT_QUOTE_MAX_AGE_NANOS: u64 =
+    crate::websocket::ONDO_WS_IDLE_TIMEOUT_SECS * 1_000_000_000;
+
 /// Explicit limits for continuous execution across configured Ondo perpetual instruments.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -478,9 +482,11 @@ impl ProductionAuthority {
             return Err("duplicate, stopped or excessive continuous command".into());
         }
         self.check_continuous_exposure(&state, &evidence, &intent)?;
+        let live_quote = evidence.quotes.get(&intent.instrument_id);
         self.check_continuous_minimum(
             &intent,
-            evidence.quotes.get(&intent.instrument_id).unwrap_or(&quote),
+            live_quote.unwrap_or(&quote),
+            live_quote.is_some(),
             minimum,
             get_atomic_clock_realtime().get_time_ns().as_u64(),
         )?;
@@ -579,8 +585,19 @@ impl ProductionAuthority {
     ) -> Result<(), String> {
         let config = self.continuous_config();
         let now = get_atomic_clock_realtime().get_time_ns().as_u64();
+        let candidate_max_age = if candidate.price.is_some() {
+            CONTINUOUS_LIMIT_QUOTE_MAX_AGE_NANOS
+        } else {
+            CONTINUOUS_MARKET_QUOTE_MAX_AGE_NANOS
+        };
         let candidate_mark = self
-            .continuous_quote_mark(state, evidence, candidate.instrument_id, now)?
+            .continuous_quote_mark(
+                state,
+                evidence,
+                candidate.instrument_id,
+                now,
+                Some(candidate_max_age),
+            )?
             .max(candidate.price.unwrap_or_default());
         let notional = candidate
             .quantity
@@ -597,7 +614,7 @@ impl ProductionAuthority {
         for instrument in net.keys() {
             marks.insert(
                 *instrument,
-                self.continuous_quote_mark(state, evidence, *instrument, now)?,
+                self.continuous_quote_mark(state, evidence, *instrument, now, None)?,
             );
         }
         let mut pending = Vec::new();
@@ -646,7 +663,7 @@ impl ProductionAuthority {
         }
         for (intent, quantity) in pending {
             let price = self
-                .continuous_quote_mark(state, evidence, intent.instrument_id, now)?
+                .continuous_quote_mark(state, evidence, intent.instrument_id, now, None)?
                 .max(intent.price.unwrap_or_default());
             gross = gross
                 .checked_add(
@@ -668,22 +685,34 @@ impl ProductionAuthority {
         evidence: &ProductionEvidence,
         instrument: InstrumentId,
         now: u64,
+        max_live_age_nanos: Option<u64>,
     ) -> Result<Decimal, String> {
-        let quote = evidence
+        if evidence.disconnected_quotes.contains(&instrument) {
+            return Err("continuous position quote is stale or invalid".into());
+        }
+        let (quote, from_live_evidence) = evidence
             .quotes
             .get(&instrument)
+            .map(|quote| (quote, true))
             .or_else(|| {
                 state
                     .contexts
                     .values()
                     .map(|(_, quote, _)| quote)
                     .find(|quote| quote.instrument_id == instrument)
+                    .map(|quote| (quote, false))
             })
             .ok_or("continuous position has no authoritative native quote")?;
+        let max_age_nanos = if from_live_evidence {
+            max_live_age_nanos
+        } else {
+            Some(CONTINUOUS_MARKET_QUOTE_MAX_AGE_NANOS)
+        };
         if quote.instrument_id != instrument
             || quote.ts_init.as_u64() < self.created_at
             || quote.ts_init.as_u64() > now
-            || now.saturating_sub(quote.ts_init.as_u64()) > 2_000_000_000
+            || max_age_nanos
+                .is_some_and(|bound| now.saturating_sub(quote.ts_init.as_u64()) > bound)
             || quote.bid_price.as_decimal() <= Decimal::ZERO
             || quote.ask_price < quote.bid_price
             || quote.bid_size.as_decimal() <= Decimal::ZERO
@@ -698,13 +727,19 @@ impl ProductionAuthority {
         &self,
         intent: &ContinuousIntent,
         quote: &QuoteTick,
+        from_live_evidence: bool,
         minimum: Option<Decimal>,
         now: u64,
     ) -> Result<(), String> {
+        let max_age_nanos = if from_live_evidence && intent.price.is_some() {
+            CONTINUOUS_LIMIT_QUOTE_MAX_AGE_NANOS
+        } else {
+            CONTINUOUS_MARKET_QUOTE_MAX_AGE_NANOS
+        };
         if quote.instrument_id != intent.instrument_id
             || quote.ts_init.as_u64() < self.created_at
             || quote.ts_init.as_u64() > now
-            || now.saturating_sub(quote.ts_init.as_u64()) > 2_000_000_000
+            || now.saturating_sub(quote.ts_init.as_u64()) > max_age_nanos
             || quote.bid_price.as_decimal() <= Decimal::ZERO
             || quote.ask_price < quote.bid_price
             || quote.bid_size.as_decimal() <= Decimal::ZERO
@@ -921,13 +956,17 @@ impl ProductionAuthority {
         let evidence = self.evidence(false)?;
         let now = get_atomic_clock_realtime().get_time_ns().as_u64();
         let current_quote = |evidence: &ProductionEvidence| {
+            if evidence.disconnected_quotes.contains(&intent.instrument_id) {
+                return None;
+            }
             evidence
                 .quotes
                 .get(&intent.instrument_id)
                 .copied()
-                .or_else(|| intent.price.map(|_| prepared_quote))
+                .map(|quote| (quote, true))
+                .or_else(|| intent.price.map(|_| (prepared_quote, false)))
         };
-        let quote =
+        let (quote, from_live_evidence) =
             current_quote(&evidence).ok_or("native continuous market quote is unavailable")?;
         let (tick, step) = self.continuous_market_ready(&state, intent.instrument_id, now)?;
         if expected.as_slice() != body
@@ -943,12 +982,10 @@ impl ProductionAuthority {
             || intent
                 .price
                 .is_some_and(|price| price % tick != Decimal::ZERO)
-            || self
-                .check_continuous_minimum(&intent, &quote, minimum, now)
-                .is_err()
         {
             return Err("continuous native body, quote, increments or minimum is invalid".into());
         }
+        self.check_continuous_minimum(&intent, &quote, from_live_evidence, minimum, now)?;
         self.check_continuous_rate(&mut state, now)?;
         if evidence.unknown > self.continuous_config().max_unresolved_orders as usize
             || Self::continuous_live_orders(&state, &evidence)
@@ -984,6 +1021,7 @@ impl ProductionAuthority {
                     && send_now.saturating_sub(*at)
                         <= crate::reconciliation::ONDO_PRODUCTION_READING_FRESHNESS_NANOS
             });
+        let mut durable_quote_lost = false;
         let valid = state
             .dms_confirmed_deadline
             .is_some_and(|deadline| send_now < deadline)
@@ -992,10 +1030,23 @@ impl ProductionAuthority {
                 .continuous_market_ready(&state, intent.instrument_id, send_now)
                 .is_ok()
             && latest.is_ok_and(|latest| {
-                current_quote(&latest).is_some_and(|quote| {
-                    self.check_continuous_minimum(&intent, &quote, minimum, send_now)
-                        .is_ok()
-                }) && latest.unknown <= self.continuous_config().max_unresolved_orders as usize
+                let quote_ok = match current_quote(&latest) {
+                    Some((quote, from_live)) => match self.check_continuous_minimum(
+                        &intent, &quote, from_live, minimum, send_now,
+                    ) {
+                        Ok(()) => true,
+                        Err(reason) => {
+                            durable_quote_lost = reason.contains("quote");
+                            false
+                        }
+                    },
+                    None => {
+                        durable_quote_lost = true;
+                        false
+                    }
+                };
+                quote_ok
+                    && latest.unknown <= self.continuous_config().max_unresolved_orders as usize
                     && self
                         .check_continuous_account(&state, &latest, send_now, !intent.reduce_only)
                         .is_ok_and(|own| {
@@ -1003,9 +1054,13 @@ impl ProductionAuthority {
                                 || Self::check_continuous_reduction(&state, &latest, &intent, &own)
                                     .is_ok()
                         })
-                    && self
-                        .check_continuous_exposure(&state, &latest, &intent)
-                        .is_ok()
+                    && match self.check_continuous_exposure(&state, &latest, &intent) {
+                        Ok(()) => true,
+                        Err(reason) => {
+                            durable_quote_lost = reason.contains("quote");
+                            false
+                        }
+                    }
             });
         // A persisted intent remains owned even if the last instant's admission fails
         state.creates.insert(
@@ -1025,6 +1080,9 @@ impl ProductionAuthority {
                 state.known_zero.insert(intent.client_order_id);
             } else {
                 state.frozen = true;
+            }
+            if durable_quote_lost {
+                return Err("continuous native quote expired during durable reservation".into());
             }
             return Err("continuous admission expired during durable reservation".into());
         }
@@ -1339,6 +1397,7 @@ mod tests {
             available_margin_usdc: Some(Decimal::from(1000)),
             funding_accounted_usdc: Some(Decimal::ZERO),
             quotes,
+            disconnected_quotes: BTreeSet::new(),
             orders: BTreeMap::new(),
             unknown: 0,
         }));
@@ -2460,6 +2519,199 @@ mod tests {
             assert!(result.unwrap_err().contains("quote"));
             assert!(!guard.owns("queued-original"));
         }
+        remove_journal(guard, path);
+    }
+
+    #[rstest]
+    fn test_continuous_limit_order_and_held_position_admit_resting_live_quotes() {
+        let (mut guard, evidence, path) = authority(config());
+        let now = get_atomic_clock_realtime().get_time_ns().as_u64();
+        Arc::get_mut(&mut guard).unwrap().created_at = now - 400_000_000_000;
+        let nvda: InstrumentId = "NVDA-USD-PERP.ONDO".parse().unwrap();
+        let tsla: InstrumentId = "TSLA-USD-PERP.ONDO".parse().unwrap();
+
+        // A 15s resting topOfBooksPerps quote (> 2s, <= 180s) admits a price-bounded limit IOC order.
+        let mut resting_nvda = quote(nvda, "230.00");
+        resting_nvda.ts_init = (now - 15_000_000_000).into();
+        resting_nvda.ts_event = resting_nvda.ts_init;
+        evidence.lock().quotes.insert(nvda, resting_nvda);
+        let resting_entry = body(
+            "resting-limit-entry",
+            "NVDA-USD.P",
+            "buy",
+            "0.10",
+            "230.00",
+            false,
+            "IOC",
+            false,
+        );
+        guard
+            .prepare(
+                "resting-limit-entry".into(),
+                resting_entry.clone(),
+                Some(resting_nvda),
+                None,
+            )
+            .unwrap();
+        guard
+            .authorize_post("/v1/perps/orders", &resting_entry)
+            .unwrap();
+        evidence.lock().orders.insert(
+            "resting-limit-entry".into(),
+            (
+                Decimal::from_str_exact("0.10").unwrap(),
+                true,
+                Some("resting-venue".into()),
+            ),
+        );
+        sync_reading(&guard, &evidence, true);
+
+        // Exceeding the 180s idle bound on the candidate instrument itself is refused.
+        let mut expired_nvda = quote(nvda, "230.00");
+        expired_nvda.ts_init = (now - 185_000_000_000).into();
+        expired_nvda.ts_event = expired_nvda.ts_init;
+        evidence.lock().quotes.insert(nvda, expired_nvda);
+        let expired_entry = body(
+            "expired-limit-entry",
+            "NVDA-USD.P",
+            "buy",
+            "0.10",
+            "230.00",
+            false,
+            "IOC",
+            false,
+        );
+        assert!(
+            guard
+                .prepare(
+                    "expired-limit-entry".into(),
+                    expired_entry,
+                    Some(expired_nvda),
+                    None,
+                )
+                .unwrap_err()
+                .contains("quote")
+        );
+
+        // A 300s resting quote on a held position (NVDA) does not block a fresh limit entry on TSLA.
+        let mut quiet_held_nvda = quote(nvda, "230.00");
+        quiet_held_nvda.ts_init = (now - 300_000_000_000).into();
+        quiet_held_nvda.ts_event = quiet_held_nvda.ts_init;
+        evidence.lock().quotes.insert(nvda, quiet_held_nvda);
+        evidence.lock().quotes.insert(tsla, quote(tsla, "230.00"));
+        let tsla_entry = body(
+            "tsla-with-quiet-nvda",
+            "TSLA-USD.P",
+            "buy",
+            "0.10",
+            "230.00",
+            false,
+            "IOC",
+            false,
+        );
+        prepare(&guard, &tsla_entry).unwrap();
+        guard
+            .authorize_post("/v1/perps/orders", &tsla_entry)
+            .unwrap();
+        evidence.lock().orders.insert(
+            "tsla-with-quiet-nvda".into(),
+            (
+                Decimal::from_str_exact("0.10").unwrap(),
+                true,
+                Some("tsla-venue".into()),
+            ),
+        );
+        sync_reading(&guard, &evidence, true);
+
+        // Removing the held position's quote (e.g. on public WS disconnect) refuses new entries immediately.
+        evidence.lock().quotes.remove(&nvda);
+        let blocked_tsla = body(
+            "tsla-without-nvda-quote",
+            "TSLA-USD.P",
+            "buy",
+            "0.10",
+            "230.00",
+            false,
+            "IOC",
+            false,
+        );
+        assert!(
+            prepare(&guard, &blocked_tsla)
+                .unwrap_err()
+                .contains("no authoritative")
+        );
+
+        // A queued <2s prepared limit order must not fall back to prepared_quote once feed disconnects.
+        evidence.lock().quotes.insert(nvda, quote(nvda, "230.00"));
+        let queued_nvda = body(
+            "nvda-queued-before-disconnect",
+            "NVDA-USD.P",
+            "buy",
+            "0.10",
+            "230.00",
+            false,
+            "IOC",
+            false,
+        );
+        prepare(&guard, &queued_nvda).unwrap();
+        {
+            let mut proof = evidence.lock();
+            proof.quotes.remove(&nvda);
+            proof.disconnected_quotes.insert(nvda);
+        }
+        assert!(
+            guard
+                .authorize_post("/v1/perps/orders", &queued_nvda)
+                .unwrap_err()
+                .contains("quote is unavailable")
+        );
+        assert!(guard.claim_cancelled_prepared("nvda-queued-before-disconnect"));
+
+        // Disconnect occurring during the durable reservation checkpoint must return the distinct quote-loss error.
+        {
+            let mut proof = evidence.lock();
+            proof.disconnected_quotes.remove(&nvda);
+            proof.quotes.insert(nvda, quote(nvda, "230.00"));
+        }
+        let durable_disconn = body(
+            "nvda-disconnect-during-durable",
+            "NVDA-USD.P",
+            "sell",
+            "0.10",
+            "230.00",
+            true,
+            "IOC",
+            false,
+        );
+        prepare(&guard, &durable_disconn).unwrap();
+        Arc::get_mut(&mut guard).unwrap().evidence.take();
+        let reader = Arc::clone(&evidence);
+        guard
+            .bind(Arc::new(move |checkpoint| {
+                let mut proof = reader.lock();
+                if checkpoint {
+                    proof.quotes.remove(&nvda);
+                    proof.disconnected_quotes.insert(nvda);
+                }
+                Ok(proof.clone())
+            }))
+            .unwrap();
+        let err = guard
+            .authorize_post("/v1/perps/orders", &durable_disconn)
+            .unwrap_err();
+        assert!(
+            err.contains("continuous native quote expired during durable reservation"),
+            "unexpected error: {err}",
+        );
+        assert!(guard.owns("nvda-disconnect-during-durable"));
+        assert!(
+            guard
+                .state
+                .lock()
+                .known_zero
+                .contains("nvda-disconnect-during-durable")
+        );
+
         remove_journal(guard, path);
     }
 }
